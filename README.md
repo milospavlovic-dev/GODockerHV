@@ -1,5 +1,10 @@
 # GODockerHV
 
+[![Release](https://img.shields.io/github/v/release/milospavlovic-dev/GODockerHV)](https://github.com/milospavlovic-dev/GODockerHV/releases/latest)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
+![Go 1.24+](https://img.shields.io/badge/go-1.24%2B-00ADD8)
+![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey)
+
 Run Windows and Linux virtual machines (QEMU/KVM) as Docker containers and
 manage them from a web dashboard: on your own machine and on other
 machines over SSH, next to the Docker containers and Compose stacks
