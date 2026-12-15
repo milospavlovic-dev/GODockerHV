@@ -111,11 +111,13 @@ a problem.
 
 ## How it was built
 
-GODockerHV grew out of **DockerHV**, a tool I wrote in July 2026 in bash
-with a YAD interface. That is where the core idea comes from: every VM is
-a QEMU/KVM process in its own Docker container, built from one hypervisor
-image, with per-OS start templates, a noVNC console and RDP. DockerHV was
-my own hands-on work, with AI help on parts of it.
+The idea goes back to August 2025: a set of small, separate tools I used
+to run QEMU/KVM test VMs in Docker containers. In July 2026 they became
+one desktop tool, **DockerHV**, in bash with a YAD interface. That is
+where the core idea comes from: every VM is a QEMU/KVM process in its own
+Docker container, built from one hypervisor image, with per-OS start
+templates, a noVNC console and RDP. DockerHV was my own hands-on work,
+with AI help on parts of it.
 
 In December 2026 I rebuilt it in Go as a web application, working with
 **Claude Code** (Anthropic) as the developer. I decided what to build and
