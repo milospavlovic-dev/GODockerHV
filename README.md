@@ -82,8 +82,16 @@ storage pools.
 - Docker Engine from your distribution's packages or docker.com (not the
   snap), with your user in the `docker` group. After adding yourself to
   the group, log out and in again (or reboot).
-- KVM (`/dev/kvm`) for VMs at normal speed.
-- A web browser.
+- Hardware virtualization: a CPU that supports it (Intel VT-x or AMD-V
+  on a PC), turned on in the BIOS/UEFI. Linux then provides `/dev/kvm`
+  by itself (check with `ls /dev/kvm`). There is nothing to install for
+  it: QEMU runs inside the containers, so packages such as qemu-kvm,
+  libvirt or virt-manager are not needed. In a cloud VM, `/dev/kvm`
+  exists only on bare-metal instances or instance types with nested
+  virtualization.
+- A web browser on the computer you work from: the dashboard and the VM
+  consoles (noVNC) open in it. A server, or a remote host managed over
+  SSH, needs none.
 
 ## Install
 

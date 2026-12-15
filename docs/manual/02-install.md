@@ -7,8 +7,16 @@
   `docker` group; log out and in again after adding yourself). Use
   Docker from your distribution's packages or docker.com, not the snap.
   The installer checks this but does not install Docker.
-- KVM (`/dev/kvm`) for VMs at normal speed.
-- A web browser.
+- Hardware virtualization: a CPU that supports it (Intel VT-x or AMD-V
+  on a PC), turned on in the BIOS/UEFI. Linux then provides `/dev/kvm`
+  by itself (check with `ls /dev/kvm`). There is nothing to install for
+  it: QEMU runs inside the containers, so packages such as qemu-kvm,
+  libvirt or virt-manager are not needed. In a cloud VM, `/dev/kvm`
+  exists only on bare-metal instances or instance types with nested
+  virtualization.
+- A web browser on the computer you work from: the dashboard and the VM
+  consoles (noVNC) open in it. A server, or a remote host managed over
+  SSH, needs none.
 - `sudo`, once, during installation.
 
 ## Installing

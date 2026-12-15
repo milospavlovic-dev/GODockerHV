@@ -7,7 +7,8 @@ section with its own host bar.
 
 - Docker Engine, running.
 - An SSH login whose user can use Docker (member of the `docker` group).
-- KVM, for VMs at normal speed.
+- Hardware virtualization (`/dev/kvm`), the same as on this machine (see
+  [Requirements](02-install.md#requirements)). No browser is needed there.
 
 GODockerHV itself is optional on the remote host. Without it you can
 create, start, stop, modify, snapshot and back up VMs there. With it, you
