@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GODockerHV — Login</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-page">
+<form id="login-form" class="login-box">
+  <div class="login-title"><img src="/static/logo.svg" alt="" id="app-logo"><h1>GODockerHV</h1></div>
+  <label>User name <input id="login-user" autocomplete="username" required autofocus></label>
+  <label>Password <input id="login-password" type="password" autocomplete="current-password" required></label>
+  <p id="login-error" class="error"></p>
+  <button type="submit" id="login-btn">Log in</button>
+</form>
+<script type="module" src="/static/js/login.js"></script>
+</body>
+</html>

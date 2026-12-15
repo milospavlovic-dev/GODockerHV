@@ -1,0 +1,736 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GODockerHV</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="image-bar">
+  <img src="/static/logo.svg" alt="" id="app-logo">
+  <h1>GODockerHV</h1>
+  <span id="app-version" hidden>%APP_VERSION%</span>
+  <button type="button" id="image-hosts-btn" class="admin-only" title="Add or remove remote hosts VMs can run on, reached over SSH">Add/Remove Hosts</button>
+  <button type="button" id="reload-btn" title="Reload the dashboard: hosts, VMs and their state">Reload</button>
+  <button type="button" id="clusters-btn" title="Kubernetes (k3s) clusters made of this app's VMs">Clusters</button>
+  <button type="button" id="audit-btn" title="Who changed what, from where, and whether it worked" hidden>Audit</button>
+  <button type="button" id="users-btn" title="Who may log in, and as what" hidden>Users</button>
+</div>
+<main>
+  <div id="host-sections"></div>
+</main>
+
+<template id="host-section-template">
+  <section class="host-section">
+    <div class="host-bar">
+      <button type="button" class="table-toggle" title="Show/hide the tables" aria-expanded="true">▾</button>
+      <span class="host-name">—</span>
+      <span class="host-os"></span>
+      <span class="host-kernel"></span>
+      <span class="host-app" hidden></span>
+      <a class="host-open" target="_blank" rel="noopener noreferrer" hidden>Open ↗</a>
+      <span class="host-cpu"></span>
+      <span class="host-mem"></span>
+      <span class="host-backup-warning" hidden></span>
+      <span class="host-actions"></span>
+      <span class="image-actions admin-only">
+        <span class="image-status-text">—</span>
+        <button type="button" class="image-create-btn" title="Build the debian13-hypervisor image for the first time">Create</button>
+        <button type="button" class="image-rebuild-btn" title="Rebuild the existing image (picks up Debian/package updates)">Rebuild</button>
+        <button type="button" class="image-recover-btn" title="Recreate containers for VMs whose container was lost but disk survived (e.g. after Delete without its files)" disabled>Recover</button>
+        <button type="button" class="image-restore-btn" title="Restore a backup as a VM on this host: moves a VM here or brings back one whose host died">Restore…</button>
+        <button type="button" class="image-clean-btn delete-btn" title="Remove stopped containers, dangling images and unused build cache">Clean</button>
+      </span>
+    </div>
+    <div class="host-body">
+      <div class="host-tabs" role="tablist" hidden>
+        <button type="button" class="host-tab" role="tab" data-tab="vms" aria-selected="true">VMs <span class="tab-count"></span></button>
+        <button type="button" class="host-tab" role="tab" data-tab="stacks" aria-selected="false">Stacks <span class="tab-count"></span></button>
+      </div>
+      <div class="vms-section">
+        <p class="status">Loading VMs…</p>
+        <table class="vms-table" hidden>
+          <thead>
+            <tr>
+              <th data-sort="name">Name</th><th data-sort="os">OS</th><th data-sort="status">Status</th>
+              <th data-sort="network">Network</th><th data-sort="ip">IP Address</th>
+              <th data-sort="vncraw">VNC</th><th data-sort="rdp">RDP</th><th data-sort="ssh">SSH</th>
+              <th data-sort="autostart">Autostart</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="stacks-section" hidden>
+        <div class="stacks-toolbar">
+          <span class="stacks-folder-text"></span>
+          <button type="button" class="stacks-clean-btn admin-only" title="How much disk Docker takes here; remove what nothing uses">Disk &amp; clean…</button>
+          <button type="button" class="stacks-folder-btn admin-only">Set Stacks folder…</button>
+          <button type="button" class="stack-new-btn admin-only">New stack</button>
+        </div>
+        <p class="status">Loading containers…</p>
+        <table class="vms-table stacks-table" hidden>
+          <thead>
+            <tr>
+              <th data-sort="name">Name</th><th data-sort="status">Status</th><th data-sort="containers">Containers</th>
+              <th>Ports</th><th data-sort="cpu">CPU</th><th data-sort="ram">RAM</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</template>
+
+<span id="local-host-actions" class="host-actions" hidden>
+  <button type="button" id="image-network-btn" class="admin-only" title="Manage virtual networks for VM-to-VM connectivity">Networks</button>
+  <button type="button" id="netmap-btn" title="Which network each VM is on and who can reach it">Network map</button>
+  <button type="button" id="autostart-btn" class="admin-only" title="Which VMs start with this host, in what order">Autostart</button>
+  <button id="new-vm-btn" class="admin-only" title="Create a new virtual machine">New VM</button>
+</span>
+
+<dialog id="netmap-dialog" class="netmap-dialog">
+  <h2>Network map — <span id="netmap-host"></span></h2>
+  <div id="netmap-svg" class="netmap-svg"></div>
+  <p class="hint">Solid line: reachable by address. Dashed: only through the ports published on
+    127.0.0.1 (console, VNC, RDP, SSH). Blue line: the VM is on the stack's network and
+    reaches its containers by name. Green dot: running.</p>
+  <menu><button type="button" id="netmap-close-btn">Close</button></menu>
+</dialog>
+
+<dialog id="autostart-dialog">
+  <h2>Autostart — <span id="autostart-host"></span></h2>
+  <p class="hint">VMs that were running when this host or Docker shut down start again in this
+    order; the next one waits the given seconds. A VM stopped by hand stays stopped.
+    Tick Autostart in the table to add a VM here.</p>
+  <table class="autostart-table">
+    <thead><tr><th>#</th><th>VM</th><th></th><th>Wait before next</th></tr></thead>
+    <tbody id="autostart-rows"></tbody>
+  </table>
+  <p id="autostart-status" class="hint"></p>
+  <menu>
+    <button type="button" id="autostart-cancel-btn">Cancel</button>
+    <button type="button" id="autostart-save-btn">Save</button>
+  </menu>
+</dialog>
+
+<dialog id="notice-dialog">
+  <h2 id="notice-title"></h2>
+  <div id="notice-body"></div>
+  <input id="notice-input" type="text" autocomplete="off" hidden>
+  <menu id="notice-buttons"></menu>
+</dialog>
+
+<dialog id="delete-dialog">
+  <form method="dialog" id="delete-form">
+    <h2>Delete VM — <span id="delete-vm-name"></span></h2>
+    <p class="error" id="delete-cluster-warn" hidden></p>
+    <p>Remove the container? The VM folder and disk image are kept unless you also check the box below.</p>
+    <label><input type="checkbox" name="deleteFiles"> Also permanently delete VM files and disk image</label>
+    <menu>
+      <button value="cancel">Cancel</button>
+      <button value="delete">Delete</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="vnc-password-dialog">
+  <h2>VNC Password — <span id="vnc-password-vm-name"></span></h2>
+  <p class="hint">For a VNC client (e.g. Remmina) on the VM's VNC port, or when noVNC asks for it.</p>
+  <div class="path-row">
+    <input id="vnc-password-value" type="text" readonly>
+    <button type="button" id="vnc-password-copy-btn">Copy</button>
+  </div>
+  <menu>
+    <button type="button" id="vnc-password-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="local-ip-dialog">
+  <h2>Local IP — <span id="local-ip-vm-name"></span></h2>
+  <div id="local-ip-form">
+    <p class="hint">A static address in one of this machine's networks. This machine,
+      the network and the gateway all reach the VM at that address; it leaves through
+      that gateway, not through this machine's NAT. Nothing hands out the address:
+      you set it inside the guest by hand, like on a physical server. If you don't
+      know which address and gateway to use, ask whoever runs the network first.</p>
+    <div class="path-row">
+      <input id="local-ip-ip" placeholder="IP address, e.g. 192.168.1.11">
+      <input id="local-ip-gw" placeholder="gateway, e.g. 192.168.1.1">
+    </div>
+    <p class="hint error" id="local-ip-error"></p>
+    <menu>
+      <button type="button" id="local-ip-cancel-btn">Cancel</button>
+      <button type="button" id="local-ip-save-btn">Save</button>
+    </menu>
+  </div>
+  <div id="local-ip-done" hidden>
+    <p class="hint">Saved. Start the VM and configure its network inside the guest:</p>
+    <pre id="local-ip-guest"></pre>
+    <menu>
+      <button type="button" id="local-ip-copy-btn">Copy</button>
+      <button type="button" id="local-ip-close-btn">Close</button>
+    </menu>
+  </div>
+</dialog>
+
+<dialog id="vm-stacks-dialog">
+  <h2>Stacks — <span id="vm-stacks-vm-name"></span></h2>
+  <p class="hint">The VM joins the stack's network next to its own. From the guest, a
+    container is <b>service.network</b> (e.g. <code>db.erp_default</code>); plain
+    <code>db</code> also works in guests that use DNS search domains (Windows, desktop
+    Linux; on a Linux server set <code>UseDomains=yes</code> in systemd-networkd). The
+    stack reaches the VM by its name on 22, 3389 and the ports below.</p>
+  <p class="hint">The guest must take its DNS server from DHCP (10.0.2.3). A DNS server
+    typed in by hand, e.g. the router's, left over from the Local network, does not know
+    the stack's names.</p>
+  <p class="hint error" id="vm-stacks-blocked" hidden></p>
+  <ul id="vm-stacks-list" class="vm-stacks-list"></ul>
+  <label>Ports open to the stacks <span class="hint">besides 22 and 3389, e.g. 1433, 8080</span>
+    <input type="text" id="vm-stacks-ports" placeholder="e.g. 1433, 8080" spellcheck="false">
+  </label>
+  <p class="hint error" id="vm-stacks-error"></p>
+  <menu>
+    <button type="button" id="vm-stacks-cancel-btn">Cancel</button>
+    <button type="button" id="vm-stacks-save-btn">Save</button>
+  </menu>
+</dialog>
+
+<dialog id="modify-dialog">
+  <form id="modify-form">
+    <h2>Modify — <span id="modify-vm-name"></span></h2>
+    <p id="modify-error" class="error" hidden></p>
+    <label id="modify-os-label">OS type
+      <select name="os_type">
+        <option value="Linux">Linux</option>
+        <option value="Windows">Windows</option>
+      </select>
+    </label>
+    <p id="modify-os-hint" class="hint">Picks the QEMU template: Windows gets Hyper-V enlightenments and a
+      local-time clock. The disk and TPM stay; the guest boots from its disk's EFI loader.</p>
+    <label>Cores <input name="cores" type="number" min="1" max="32" required></label>
+    <label>Threads per core <input name="threads" type="number" min="1" max="4" required></label>
+    <label>RAM (GB) <input name="ram_gb" type="number" min="1" max="256" required></label>
+    <div>
+      <p>ISO / CD-ROM drives:</p>
+      <ul id="modify-iso-list"></ul>
+      <select id="modify-iso-picker"><option value="">-- select an ISO --</option></select>
+      <button type="button" id="modify-add-iso-btn">Add ISO</button>
+    </div>
+    <p>Extra disks (size in GB):</p>
+    <ul id="modify-extra-disk-list"></ul>
+    <input id="modify-extra-disk-size" type="number" min="1" placeholder="64">
+    <button type="button" id="modify-add-extra-disk-btn">Add disk</button>
+    <p class="hint">Removing a disk here does not delete its underlying image file, but that disk will no
+      longer be attached to the VM.</p>
+    <menu>
+      <button type="button" id="modify-cancel-btn">Cancel</button>
+      <button type="button" id="modify-save-btn">Save</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="stack-editor-dialog">
+  <h2 id="stack-editor-title">New stack</h2>
+  <label>Name <span class="hint">(the folder in the Stacks folder; lower case, digits, - and _)</span>
+    <input type="text" id="stack-editor-name" autocomplete="off" spellcheck="false">
+  </label>
+  <details id="stack-editor-form">
+    <summary>Simple form (one container)</summary>
+    <label>Find an image on Docker Hub</label>
+    <div class="image-search">
+      <input type="search" id="stack-form-search" placeholder="e.g. nginx, apache, postgres" spellcheck="false" autocomplete="off">
+      <button type="button" id="stack-form-search-btn">Search</button>
+    </div>
+    <ul id="stack-form-results" class="image-results" hidden></ul>
+    <div class="stack-form-grid">
+      <label>Image <span class="hint">picked above, or typed</span>
+        <span class="image-pick">
+          <input type="text" id="stack-form-image" placeholder="e.g. nginx:alpine" spellcheck="false">
+          <select id="stack-form-tag" hidden aria-label="Version (tag)"></select>
+        </span>
+      </label>
+      <label>Ports <span class="hint">host:container, one per line</span>
+        <textarea id="stack-form-ports" rows="2" placeholder="8080:80" spellcheck="false"></textarea></label>
+      <label>Environment <span class="hint">NAME=value, one per line</span>
+        <textarea id="stack-form-env" rows="2" spellcheck="false"></textarea></label>
+      <label>Data folder in the container <span class="hint">kept in ./data next to compose.yaml; for a web server put the site's files there</span>
+        <input type="text" id="stack-form-data" placeholder="e.g. /var/lib/app" spellcheck="false"></label>
+    </div>
+    <menu><button type="button" id="stack-form-generate">Write compose.yaml below</button></menu>
+  </details>
+  <label><span id="stack-editor-file">compose.yaml</span>
+    <textarea id="stack-editor-content" class="compose-editor" rows="11" spellcheck="false" placeholder="Fill in the simple form above and press “Write compose.yaml below”, or paste a compose file here."></textarea>
+  </label>
+  <p id="stack-editor-error" class="error" hidden></p>
+  <menu>
+    <button type="button" id="stack-editor-cancel">Cancel</button>
+    <button type="button" id="stack-editor-save">Save</button>
+    <button type="button" id="stack-editor-deploy">Save and deploy</button>
+  </menu>
+</dialog>
+
+<dialog id="compose-log-dialog">
+  <h2 id="compose-log-title"></h2>
+  <pre id="compose-log-output" class="log-output"></pre>
+  <menu>
+    <button type="button" id="compose-log-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="build-log-dialog">
+  <h2>debian13-hypervisor image build <span class="build-log-note">Existing VMs keep the old image until you Modify → Save each one (stopped).</span></h2>
+  <pre id="build-log-output" class="log-output">Building… this takes a few minutes (all packages are downloaded fresh).</pre>
+  <menu>
+    <button type="button" id="build-log-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="clusters-dialog">
+  <h2>Kubernetes clusters <span class="build-log-note">k3s on cloud-image VMs: one server (runs the cluster) and agents (run your workloads).</span></h2>
+  <div id="clusters-list"></div>
+  <menu>
+    <button type="button" id="clusters-new-btn" class="admin-only">New cluster…</button>
+    <button type="button" id="clusters-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="cluster-new-dialog">
+  <form id="cluster-new-form">
+    <h2>New cluster</h2>
+    <p class="error" id="cluster-new-error" hidden></p>
+    <label>Name <input name="name" required placeholder="dev" autocomplete="off"></label>
+    <p class="hint">Lower-case. The VMs become <code>NAME-server</code>, <code>NAME-agent1</code>, …</p>
+    <label>Image <select name="image" id="cluster-new-image"></select></label>
+    <label>k3s version <select name="version" id="cluster-new-version"></select></label>
+    <label>User name <input name="user" value="dev" autocomplete="off"></label>
+    <label>SSH public key (yours, optional)
+      <textarea name="ssh_key" rows="2" placeholder="ssh-ed25519 AAAA… you@machine"></textarea>
+    </label>
+    <label>Password (optional, for the console; at least 8 characters) <input name="password" type="password" autocomplete="new-password"></label>
+    <label>Network
+      <select name="mode" id="cluster-new-mode">
+        <option value="one">All nodes on one host (a private network is made for them)</option>
+        <option value="lip">Local IP addresses (nodes may be on different hosts)</option>
+      </select>
+    </label>
+    <div id="cluster-new-lip-common" hidden>
+      <label>Gateway <input name="gateway" placeholder="192.168.1.1"></label>
+      <label>DNS server (empty = the gateway) <input name="dns"></label>
+    </div>
+    <table class="cluster-nodes">
+      <thead><tr><th>Node</th><th>Host</th><th>vCPU</th><th>RAM GB</th><th>Disk GB</th><th class="lip-col">IP address</th><th></th></tr></thead>
+      <tbody id="cluster-new-nodes"></tbody>
+    </table>
+    <button type="button" id="cluster-new-add-agent">Add agent</button>
+    <p class="hint">The app keeps its own SSH key for the nodes; your key and password are only for you. The first start takes a few minutes: each node boots, installs its packages and k3s, and the agents join the server.</p>
+    <menu>
+      <button type="button" id="cluster-new-cancel">Cancel</button>
+      <button type="button" id="cluster-new-create">Create</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="cluster-add-dialog">
+  <form id="cluster-add-form">
+    <h2>Add node to <span id="cluster-add-name"></span></h2>
+    <p class="error" id="cluster-add-error" hidden></p>
+    <p class="hint">An agent: one more VM that runs your pods. It gets the cluster's image and k3s version, and the same user, SSH keys and password as the other nodes.</p>
+    <label>Host <select name="host" id="cluster-add-host"></select></label>
+    <p class="hint" id="cluster-add-onehost" hidden>The nodes of this cluster share one host's private network, so the new one goes on the same host.</p>
+    <table class="cluster-nodes">
+      <thead><tr><th>vCPU</th><th>RAM GB</th><th>Disk GB</th></tr></thead>
+      <tbody><tr>
+        <td><input type="number" name="cores" min="1" max="32" value="2"></td>
+        <td><input type="number" name="ram_gb" min="1" max="256" value="2"></td>
+        <td><input type="number" name="disk_gb" min="4" value="20"></td>
+      </tr></tbody>
+    </table>
+    <div id="cluster-add-lip">
+      <label>IP address (free, on the host's network) <input name="ip" autocomplete="off"></label>
+      <label>Gateway <input name="gateway" autocomplete="off"></label>
+    </div>
+    <p class="hint">Takes a few minutes: the VM boots, installs its packages and k3s, and joins the server.</p>
+    <menu>
+      <button type="button" id="cluster-add-cancel">Cancel</button>
+      <button type="button" id="cluster-add-ok">Add node</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="cluster-upgrade-dialog">
+  <form id="cluster-upgrade-form">
+    <h2>Upgrade k3s: <span id="cluster-upgrade-name"></span></h2>
+    <p class="error" id="cluster-upgrade-error" hidden></p>
+    <p id="cluster-upgrade-current"></p>
+    <label>New version <select name="version" id="cluster-upgrade-version"></select></label>
+    <p class="hint">How it goes: the cluster stops for 1–2 minutes while every node's disk gets a snapshot, then starts again. The server is upgraded first, then the agents one at a time (your pods keep running on the others meanwhile). If anything fails, every node goes back to its snapshot and the cluster runs the old version again.</p>
+    <p class="hint">The snapshot (<code id="cluster-upgrade-snap"></code>) stays in each node's Snapshots: delete it when you are happy; the next upgrade replaces it. Kubernetes moves one minor version at a time (1.33 → 1.34), so only those are offered.</p>
+    <menu>
+      <button type="button" id="cluster-upgrade-cancel">Cancel</button>
+      <button type="button" id="cluster-upgrade-ok">Upgrade</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="users-dialog">
+  <h2>Users <span class="build-log-note">An admin may change everything, an operator may start, stop and look.</span></h2>
+  <p class="error" id="users-error" hidden></p>
+  <table class="users-table">
+    <thead><tr><th>Name</th><th>Role</th><th></th></tr></thead>
+    <tbody id="users-body"></tbody>
+  </table>
+  <p class="hint">Your own password: click your name at the top right. If every admin is locked out,
+    <code>dockerhv user passwd &lt;name&gt;</code> on the server still works.</p>
+  <menu>
+    <button type="button" id="users-add-btn">Add user</button>
+    <button type="button" id="users-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="user-form-dialog">
+  <form id="user-form">
+    <h2 id="user-form-title"></h2>
+    <p class="error" id="user-form-error" hidden></p>
+    <p class="hint" id="user-form-hint" hidden></p>
+    <label data-field="name">Name <input name="name" autocomplete="off" placeholder="letters, digits, . _ -"></label>
+    <label data-field="role">Role
+      <select name="role">
+        <option value="operator">operator: start, stop, look</option>
+        <option value="admin">admin: everything</option>
+      </select>
+    </label>
+    <label data-field="old">Current password <input name="old_password" type="password" autocomplete="current-password"></label>
+    <label data-field="password">New password (at least 8 characters) <input name="password" type="password" autocomplete="new-password"></label>
+    <label data-field="password">New password again <input name="password2" type="password" autocomplete="new-password"></label>
+    <label data-field="admin">Your password, to confirm <input name="admin_password" type="password" autocomplete="current-password"></label>
+    <menu>
+      <button type="button" id="user-form-cancel">Cancel</button>
+      <button type="submit" id="user-form-ok">OK</button>
+    </menu>
+  </form>
+</dialog>
+
+<dialog id="audit-dialog">
+  <h2>Audit log <span class="build-log-note">Changes, logins and refused attempts, newest first (last 2000).</span></h2>
+  <div class="audit-toolbar">
+    <input id="audit-filter" type="search" placeholder="Filter: user, VM, action, address…">
+    <label><input id="audit-failed-only" type="checkbox"> Failed only</label>
+    <span id="audit-count"></span>
+  </div>
+  <div class="audit-scroll">
+    <table class="audit-table">
+      <thead><tr><th>Time</th><th>User</th><th>Address</th><th>Action</th><th>Target</th><th>Detail</th><th>Host</th><th>Result</th></tr></thead>
+      <tbody id="audit-body"></tbody>
+    </table>
+  </div>
+  <menu>
+    <button type="button" id="audit-refresh-btn">Refresh</button>
+    <button type="button" id="audit-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="vm-log-dialog">
+  <h2>Log — <span id="vm-log-vm-name"></span> <select id="vm-log-picker" hidden aria-label="Container"></select> <span id="vm-log-note" class="build-log-note"></span></h2>
+  <pre id="vm-log-output" class="log-output"></pre>
+  <menu>
+    <button type="button" id="vm-log-copy-btn">Copy</button>
+    <button type="button" id="vm-log-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="snapshots-dialog">
+  <h2>Snapshots — <span id="snap-vm-name"></span></h2>
+  <ul id="snap-list"></ul>
+  <div class="path-row">
+    <input id="new-snap-name" placeholder="snapshot name">
+    <button type="button" id="snap-create-btn">Create</button>
+  </div>
+  <menu>
+    <button type="button" id="snap-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="backups-dialog">
+  <h2>Backups — <span id="backup-vm-name"></span></h2>
+  <p class="hint" id="backup-folder-line"></p>
+  <div class="path-row admin-only">
+    <input id="backup-folder-input" placeholder="backup folder on this host, e.g. /mnt/backup">
+    <button type="button" id="backup-folder-browse-btn">Browse…</button>
+    <button type="button" id="backup-folder-save-btn">Set folder</button>
+  </div>
+  <p class="hint backup-warning" id="backup-folder-warnings"></p>
+  <p id="backup-job"></p>
+  <fieldset id="backup-sched">
+    <legend>Scheduled backups</legend>
+    <p class="hint" id="backup-sched-line"></p>
+    <div class="backup-sched-row admin-only">
+      <label>Host: at <select id="backup-sched-hour"></select>:<select id="backup-sched-minute" aria-label="minute"></select></label>
+      <span id="backup-sched-days"></span>
+      <button type="button" id="backup-sched-save-btn">Save schedule</button>
+      <button type="button" id="backup-sched-off-btn">Turn off</button>
+    </div>
+    <div class="backup-sched-row">
+      <label><input type="checkbox" id="backup-vm-enabled"> Include this VM</label>
+      <label title="Otherwise a running VM is skipped"><input type="checkbox" id="backup-vm-maystop"> May shut it down for the backup</label>
+      <label>Keep <input type="number" id="backup-vm-keep" min="1" max="365" value="7"> scheduled</label>
+      <button type="button" id="backup-vm-save-btn" class="admin-only">Save</button>
+    </div>
+    <p id="backup-sched-last"></p>
+  </fieldset>
+  <ul id="backup-list"></ul>
+  <p class="hint">A backup is the whole VM folder (disks, UEFI, TPM, settings) packed into one
+    .tar.zst in the backup folder, on the host the VM runs on. A running VM is shut down for it
+    and started again afterwards. Restore brings the VM back exactly as it was: its MAC and IP
+    addresses are never changed. Scheduled backups run on the host itself, also when this app
+    is closed; only the newest scheduled ones are kept, manual ones are never deleted.</p>
+  <menu>
+    <button type="button" id="backup-now-btn">Backup now</button>
+    <button type="button" id="backup-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="restore-dialog">
+  <h2>Restore from backup — <span id="restore-node-name"></span></h2>
+  <div class="path-row">
+    <input id="restore-dir" placeholder="folder on this host with backups, e.g. /mnt/backup">
+    <button type="button" id="restore-dir-browse-btn">Browse…</button>
+    <button type="button" id="restore-dir-show-btn">Show</button>
+  </div>
+  <p class="hint" id="restore-folder-line"></p>
+  <p class="backup-warning" id="restore-error"></p>
+  <div id="restore-list-wrap">
+    <table id="restore-table">
+      <thead><tr><th></th><th>VM</th><th>Backed up on</th><th>When</th><th>Size</th><th></th><th>Folder</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <fieldset id="restore-form" hidden>
+    <legend>Restore <span id="restore-pick"></span></legend>
+    <label>Name on this host <input id="restore-as" maxlength="64"></label>
+    <p class="hint" id="restore-name-hint"></p>
+    <p id="restore-existing"></p>
+    <label id="restore-stop-label" hidden><input type="checkbox" id="restore-stop" checked> Once restored, shut the original down and turn off its autostart (it is never deleted)</label>
+  </fieldset>
+  <p id="restore-job"></p>
+  <p class="hint">The VM keeps its MAC and IP addresses and its UUID, also under another name, so it
+    can't run while its original runs: Start refuses that. What this host lacks is left out and
+    reported: a network (choose one before starting), ISO files, taken host ports. The restored VM
+    does not start with the host until you turn that on. Hosts that don't answer are not checked
+    for a VM with the same name or identity.</p>
+  <menu>
+    <button type="button" id="restore-go-btn" disabled>Restore</button>
+    <button type="button" id="restore-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="recover-dialog">
+  <h2>Recoverable VMs</h2>
+  <p class="hint">Container lost (e.g. Delete without its files, or Docker reinstalled) but disk intact.
+    Recreate rebuilds the container from saved settings — the disk is never touched.</p>
+  <ul id="recover-list"></ul>
+  <menu>
+    <button type="button" id="recover-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="network-dialog">
+  <h2>Network Manager</h2>
+  <p class="hint"><b>Docker</b> — the default: isolated VM, internet through this machine's NAT,
+    console/RDP/SSH through 127.0.0.1 ports.</p>
+  <p class="hint"><b>Your own networks</b> (added below) — Docker NAT as above, plus a second
+    network card on a private segment shared only by VMs on this host assigned to the same
+    network. No DHCP there: give each guest a static address with no gateway and no DNS
+    (e.g. 192.168.50.1/24, 192.168.50.2/24), so internet still goes through the first card.</p>
+  <p class="hint"><b>Local network</b> — the VM is like a physical computer on your LAN: own MAC
+    on the switch, address from your DHCP server, sees LAN broadcasts (network discovery,
+    printers). Offered only over a wired connection. Other devices reach it at its LAN address;
+    this computer only through its 127.0.0.1 ports, not the LAN address.</p>
+  <p class="hint"><b>Local IP</b> — a static address in one of this machine's networks, reachable
+    from this machine too; this machine routes it, so no LAN broadcasts. You type the address and
+    gateway here and set them in the guest by hand. Only for a stopped VM on this host.</p>
+  <ul id="network-list"></ul>
+  <div class="path-row labeled-row">
+    <label>Network name <input id="new-network-name" placeholder="e.g. Lab"></label>
+    <label>Multicast address <input id="new-network-addr" placeholder="239.255.0.1"></label>
+    <label>Port <input id="new-network-port" type="number" placeholder="10000"></label>
+    <button type="button" id="network-create-btn">Add new network</button>
+  </div>
+  <p class="hint">Multicast address and port carry the VM-to-VM traffic; the suggested values are
+    free, keep them unless you know you need others.</p>
+  <menu>
+    <button type="button" id="network-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="node-dialog">
+  <h2>Hosts</h2>
+  <p class="hint">"This machine" is always available (the local Docker daemon). Add a
+    remote host reached over SSH — it needs Docker Engine installed and reachable via
+    your own ssh config/keys (the same as running <code>ssh &lt;ssh_host&gt;</code> yourself),
+    nothing else. A password is also accepted for hosts with no key set up yet, a
+    convenience for a fresh install: the host's key is trusted on the first connection and
+    checked from then on, but the password is stored here, so set up a key when you can.</p>
+  <p class="hint">Folders aren't asked here. If the host already runs GODockerHV, its own disks,
+    ISO and VM folders are used, so both apps work on the same VMs; otherwise pick them in the
+    New VM wizard.</p>
+  <ul id="node-list"></ul>
+  <div class="path-row">
+    <input id="new-node-name" placeholder="host name">
+    <input id="new-node-ssh-host" placeholder="user@host">
+    <input id="new-node-password" type="password" placeholder="password (optional, or use ssh keys)">
+    <button type="button" id="node-create-btn">Add new host</button>
+  </div>
+  <menu>
+    <button type="button" id="node-close-btn">Close</button>
+  </menu>
+</dialog>
+
+<dialog id="clean-dialog">
+  <h2>Clean up Docker disk usage — <span id="clean-node-name"></span></h2>
+  <pre id="clean-status-output">Loading…</pre>
+  <label id="clean-unused-row" hidden><input type="checkbox" id="clean-unused"> Also remove the images no container uses:
+    <span id="clean-unused-sum"></span></label>
+  <pre id="clean-unused-list" hidden></pre>
+  <p class="hint">Removes stopped containers that are not a VM or part of a stack, images
+    without a name, and the build cache. VMs, stacks, GODockerHV's own helpers, the
+    debian13-hypervisor image and the copies kept for Rollback are never touched. An
+    unused image of a stack that is down is pulled again at its next Deploy.</p>
+  <menu>
+    <button type="button" id="clean-cancel-btn">Cancel</button>
+    <button type="button" id="clean-confirm-btn" class="delete-btn">Clean now</button>
+  </menu>
+</dialog>
+
+<dialog id="browse-dialog">
+  <h2>Choose a folder</h2>
+  <p id="browse-path"></p>
+  <ul id="browse-list"></ul>
+  <menu>
+    <button type="button" id="browse-cancel-btn">Cancel</button>
+    <button type="button" id="browse-select-btn">Select this folder</button>
+  </menu>
+</dialog>
+
+<dialog id="wizard-dialog">
+  <form id="wizard-form">
+    <p id="wizard-error" class="error" hidden></p>
+    <div class="wizard-stepper" id="wizard-stepper"></div>
+
+    <section data-step="1">
+      <h2>System</h2>
+      <label>Host <select name="node" id="wizard-node"></select></label>
+      <label>Install from
+        <select name="source" id="wizard-source">
+          <option value="iso">ISO file (you run the installer)</option>
+          <option value="cloud">Cloud image (Linux, ready in about a minute)</option>
+        </select>
+      </label>
+      <label>Operating system
+        <select name="os_type">
+          <option>Linux</option>
+          <option>Windows</option>
+        </select>
+      </label>
+      <label>VM name <input name="name" required placeholder="CNT-DEB-13"></label>
+    </section>
+
+    <section data-step="2">
+      <h2>Locations</h2>
+      <p class="hint" id="wizard-locations-hint"></p>
+      <label>Disks folder
+        <span class="path-row">
+          <input name="disks_root" required placeholder="/home/user/DockerHV-VMs">
+          <button type="button" class="browse-btn" data-target="disks_root">Browse…</button>
+        </span>
+      </label>
+      <label>ISO files folder
+        <span class="path-row">
+          <input name="iso_repo" required placeholder="/home/user/ISO">
+          <button type="button" class="browse-btn" data-target="iso_repo">Browse…</button>
+        </span>
+      </label>
+    </section>
+
+    <section data-step="3">
+      <div id="wizard-media-iso">
+        <h2>Media</h2>
+        <p>ISO / CD-ROM drives:</p>
+        <ul id="iso-list"></ul>
+        <select id="iso-picker"><option value="">-- select an ISO --</option></select>
+        <button type="button" id="add-iso-btn">Add ISO</button>
+      </div>
+      <div id="wizard-media-cloud" hidden>
+        <h2>Cloud image</h2>
+        <p class="hint">A ready-made Linux system: no installer. On its first start the VM sets up the user, the SSH key and the network by itself (cloud-init).</p>
+        <label>Image <select name="cloud_image" id="wizard-cloud-image"></select></label>
+        <p class="hint" id="wizard-cloud-image-state"></p>
+        <button type="button" id="wizard-cloud-download-btn" hidden>Download</button>
+        <label>User name <input name="cloud_user" value="dev" autocomplete="off"></label>
+        <label>SSH public key
+          <select id="wizard-cloud-key-picker"><option value="">-- paste below, or pick one --</option></select>
+          <textarea name="cloud_ssh_key" rows="3" placeholder="ssh-ed25519 AAAA… you@machine"></textarea>
+        </label>
+        <label>Password (optional, for the console; at least 8 characters)
+          <input name="cloud_password" type="password" autocomplete="new-password">
+        </label>
+        <label>Network <select name="cloud_network" id="wizard-cloud-network"></select></label>
+        <div id="wizard-cloud-lip" hidden>
+          <p class="hint">The VM gets this address on the host's network and leaves only through the gateway. cloud-init sets it in the guest.</p>
+          <label>IP address <input name="cloud_lip_ip" placeholder="192.168.1.61"></label>
+          <label>Gateway <input name="cloud_lip_gw" placeholder="192.168.1.1"></label>
+          <label>DNS server (empty = the gateway) <input name="cloud_dns"></label>
+        </div>
+        <div id="wizard-cloud-custom" hidden>
+          <label>Static address on this network (optional) <input name="cloud_address" placeholder="10.77.0.11/24"></label>
+        </div>
+      </div>
+    </section>
+
+    <section data-step="4">
+      <h2>Disk</h2>
+      <label>Boot disk size (GB) <input name="disk_size" type="number" min="1" value="128" required></label>
+    </section>
+
+    <section data-step="5">
+      <h2>Extra disks (size in GB)</h2>
+      <ul id="extra-disk-list"></ul>
+      <input id="extra-disk-size" type="number" min="1" placeholder="64">
+      <button type="button" id="add-extra-disk-btn">Add disk</button>
+    </section>
+
+    <section data-step="6">
+      <h2>CPU / RAM</h2>
+      <label>Cores <input name="cores" type="number" value="2" min="1" max="32" required></label>
+      <label>Threads per core <input name="threads" type="number" value="2" min="1" max="4" required></label>
+      <label>RAM (GB) <input name="ram_gb" type="number" value="8" min="1" max="256" required></label>
+    </section>
+
+    <section data-step="7">
+      <h2>Ports</h2>
+      <label>Host port for noVNC <input name="port_vnc" type="number" required></label>
+      <label>Host port for native VNC <input name="port_vnc_raw" type="number" required></label>
+      <label>Host port for RDP <input name="port_rdp" type="number" required></label>
+      <label>Host port for SSH <input name="port_ssh" type="number" required></label>
+    </section>
+
+    <section data-step="8">
+      <h2>Confirm</h2>
+      <pre id="wizard-summary"></pre>
+      <label><input type="checkbox" id="launch-now-checkbox" checked> Launch now</label>
+    </section>
+
+    <menu>
+      <button type="button" value="cancel" id="wizard-cancel-btn">Cancel</button>
+      <button type="button" value="back" id="wizard-back-btn">Back</button>
+      <button type="button" value="next" id="wizard-next-btn">Next</button>
+      <button type="button" value="create" id="wizard-create-btn" hidden>Create</button>
+    </menu>
+  </form>
+</dialog>
+
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

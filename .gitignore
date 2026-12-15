@@ -1,0 +1,13 @@
+/dockerhv
+config.json
+networks.json
+users.json
+audit.log*
+/tls/
+/vms/
+/bug_pic/
+/Templates_DEV- donotcomitthis/
+
+# Build products of make installation (binaries + tarball); releases are git tags
+/GODockerHV-Installation.tar.gz
+/Installation/dockerhv-linux-*
