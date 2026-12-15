@@ -13,6 +13,10 @@ those VMs.
 
 ![The dashboard](docs/screenshots/dashboard.png)
 
+**Download:** installer packages are on the
+[Releases](https://github.com/milospavlovic-dev/GODockerHV/releases/latest)
+page; see [Install](#install).
+
 ## Why
 
 GODockerHV is not a replacement for Proxmox, XCP-ng or libvirt with
@@ -75,13 +79,46 @@ storage pools.
 ## Requirements
 
 - Linux on amd64 (an arm64 build of the app is included).
-- Docker Engine, with your user in the `docker` group.
+- Docker Engine from your distribution's packages or docker.com (not the
+  snap), with your user in the `docker` group. After adding yourself to
+  the group, log out and in again (or reboot).
 - KVM (`/dev/kvm`) for VMs at normal speed.
 - A web browser.
 
 ## Install
 
-Build from source (Go 1.24 or newer):
+Every [release](https://github.com/milospavlovic-dev/GODockerHV/releases/latest)
+has a ready-made installer package, in three formats with the same
+contents. Download one:
+
+| File | How to use it |
+|---|---|
+| `GODockerHV-Installation.tar.gz` | unpack with `tar xzf` (any Linux) |
+| `GODockerHV-Installation.zip` | unpack with `unzip` or the file manager |
+| `GODockerHV-Installation.7z` | unpack with `7z x` |
+| `SHA256SUMS` | check the download: `sha256sum -c SHA256SUMS --ignore-missing` |
+
+Each package holds the `Installation/` folder: `install.sh`, the program
+for amd64 and arm64, and the image build files. The green **Code** button
+gives the source code only, without the program, and `install.sh` then
+stops with "Expected binary not found".
+
+```
+tar xzf GODockerHV-Installation.tar.gz
+cd Installation
+./install.sh
+```
+
+It explains the two modes, asks which one you want and which port to use
+(default 7070). Upgrading is the same: download the new release and run
+`./install.sh` again.
+
+On first use, **Create** in the dashboard builds the hypervisor image on
+that host.
+
+### Build from source
+
+Needs Go 1.24 or newer:
 
 ```
 git clone https://github.com/milospavlovic-dev/GODockerHV.git
@@ -93,12 +130,7 @@ cd Installation
 
 `make installation` puts the binaries into the `Installation/` folder and
 also packs it as `GODockerHV-Installation.tar.gz`. Copy either one to any
-machine and run `./install.sh` there. It explains the two modes, asks
-which one you want and which port to use (default 7070). Upgrading is the
-same command.
-
-On first use, **Create** in the dashboard builds the hypervisor image on
-that host.
+machine and run `./install.sh` there.
 
 ## Documentation
 

@@ -12,6 +12,16 @@ Start with the logs:
 
 ## The app
 
+**`install.sh`: "Expected binary not found".**
+The folder came from the source code (the green **Code** button on
+GitHub), which has no program in it. Download
+`GODockerHV-Installation.tar.gz` from **Releases** instead, or build it
+with `make installation`.
+
+**`permission denied` on the Docker socket right after installing Docker.**
+Your user was just added to the `docker` group; that takes effect after
+logging out and in again (or a reboot).
+
 **The dashboard shows a Docker error instead of the VMs.**
 Docker isn't installed, isn't running, or your user isn't in the `docker`
 group. Check with `docker info`. After adding yourself to the group, log

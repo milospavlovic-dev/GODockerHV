@@ -4,19 +4,28 @@
 
 - Linux, amd64 or arm64.
 - Docker Engine, running, and your user able to use it (member of the
-  `docker` group). The installer checks this but does not install Docker.
+  `docker` group; log out and in again after adding yourself). Use
+  Docker from your distribution's packages or docker.com, not the snap.
+  The installer checks this but does not install Docker.
 - KVM (`/dev/kvm`) for VMs at normal speed.
 - A web browser.
 - `sudo`, once, during installation.
 
 ## Installing
 
-Copy the `Installation/` folder (or unpack `GODockerHV-Installation.tar.gz`)
-to the machine and run:
+Download `GODockerHV-Installation.tar.gz` (or the `.zip` or `.7z`) from
+the project's **Releases** page on GitHub, not the green **Code** button:
+that one has the source code without the program. Unpack it on the
+machine and run the installer:
 
 ```
+tar xzf GODockerHV-Installation.tar.gz
+cd Installation
 ./install.sh
 ```
+
+A copy of the `Installation/` folder made with `make installation` works
+the same way.
 
 It explains the two modes, asks which one you want, then asks for the
 port (default 7070). The default install folder is `~/GODockerHV`.
