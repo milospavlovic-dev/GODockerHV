@@ -74,7 +74,34 @@ gateway to use, ask whoever runs the network.
 4. Start the VM and set the network in the guest.
 
 A Local IP guest can't send with any other source address: the host lets
-out only its own address, only through its gateway.
+out only the VMs' own and shared addresses, only through their gateway.
+
+### Shared addresses
+
+Some addresses belong to a group of VMs and move between them: a Windows
+failover cluster's own address, an availability group listener, a
+keepalived virtual IP. The host doesn't know such an address until you
+tell it, so the VMs reach it but the host and the LAN don't.
+
+1. Click **Networks** and find **Shared addresses of Local IP VMs**.
+2. Type the **IP address**, tick the VMs that share it and click **Save
+   address**. The VMs keep running; nothing is changed in them.
+
+The host then routes the address to these VMs while at least one of them
+runs, also after a reboot. Whichever VM holds the address answers, so a
+failover needs no change here. **Edit** changes the VMs or the name;
+**Remove** takes the address away from the host.
+
+An address is refused if it's outside the VMs' network, is the host's or
+the gateway's, belongs to a VM, or something else on the network already
+answers at it. The VMs must be on **Local IP** with the same gateway, on
+this host.
+
+A cluster name in DNS works from a computer only if that computer asks the
+DNS server that knows it (for Windows, the domain controller); the address
+itself always works.
+
+### On other hosts and in Windows
 
 On a remote host, Local IP needs GODockerHV installed on that host,
 because the host's own GODockerHV sets up the routing (the

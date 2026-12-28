@@ -6,6 +6,7 @@
 import { showAlert } from "./notice.js";
 import { callAPI, callAPIJSON } from "../api.js";
 import { escapeHtml } from "../format.js";
+import { loadSharedAddresses } from "./shared-addresses.js";
 import { lastVMs, renderAllSections } from "../host-sections.js";
 
 export let lastNetworks = [];
@@ -102,6 +103,7 @@ imageNetworkBtn.addEventListener("click", async () => {
   newNetworkNameInput.value = "";
   newNetworkAddrInput.value = suggestion.addr;
   newNetworkPortInput.value = suggestion.port;
+  loadSharedAddresses();
   networkDialog.showModal();
 });
 

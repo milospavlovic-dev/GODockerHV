@@ -30,7 +30,8 @@ const (
 	iptComment = "godockerhv-netd"
 )
 
-// Entry is one running "Local IP" VM as netd sees it.
+// Entry is one address netd routes to the bridge: a running "Local IP"
+// VM's own, or one its VMs share (sharedEntries).
 type Entry struct {
 	Name    string
 	IP      net.IP

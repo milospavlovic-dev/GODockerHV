@@ -560,6 +560,23 @@
   </div>
   <p class="hint">Multicast address and port carry the VM-to-VM traffic; the suggested values are
     free, keep them unless you know you need others.</p>
+  <fieldset id="shared-addresses">
+    <legend>Shared addresses of Local IP VMs</legend>
+    <p class="hint">An address that moves between VMs by itself: a Windows cluster's own address, an
+      availability group listener, a virtual IP. This machine routes it to these VMs, and
+      whichever of them holds it answers, so a failover needs no change here. The running VMs
+      are not touched. Only for VMs on this host.</p>
+    <ul id="shared-list"></ul>
+    <div id="shared-form" class="admin-only">
+      <div class="path-row labeled-row">
+        <label>IP address <input id="shared-ip" autocomplete="off" placeholder="free, on the VMs' network"></label>
+        <label>Name (optional) <input id="shared-name" maxlength="60" placeholder="e.g. AG listener"></label>
+        <button type="button" id="shared-save-btn">Save address</button>
+      </div>
+      <div id="shared-vms"></div>
+    </div>
+    <p class="error" id="shared-error"></p>
+  </fieldset>
   <menu>
     <button type="button" id="network-close-btn">Close</button>
   </menu>

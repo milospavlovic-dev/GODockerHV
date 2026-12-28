@@ -54,6 +54,8 @@ storage pools.
 - Docker bridge, custom networks between VMs, a VM directly on the LAN
   (macvlan), and "Local IP": a static LAN address that the host itself
   can reach too (routed, no extra MAC on the switch).
+- Shared addresses for "Local IP" VMs: a failover cluster's address, an
+  availability group listener or a virtual IP that moves between VMs.
 - A network map of hosts, networks, VMs and stacks.
 
 **Hosts, containers and clusters**

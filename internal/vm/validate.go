@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
+	"unicode"
+
+	"dockerhv/internal/docker"
 )
 
 // nameRE matches VM and network names: what Docker itself accepts for a
@@ -129,6 +133,26 @@ func ValidateLocalIPs(ips []LocalIP) error {
 				return fmt.Errorf("%s is not a unicast host address", a)
 			}
 		}
+	}
+	return nil
+}
+
+// ValidateSharedAddress checks an address several Local IP VMs share. Like
+// a VM's own it becomes ip/iptables arguments run by netd as root on the
+// host.
+func ValidateSharedAddress(a docker.SharedAddress) error {
+	ip := net.ParseIP(a.IP)
+	if ip == nil || ip.To4() == nil || a.IP != ip.To4().String() {
+		return fmt.Errorf("%q is not an IPv4 address", a.IP)
+	}
+	if !ip.IsGlobalUnicast() {
+		return fmt.Errorf("%s is not a unicast host address", a.IP)
+	}
+	if len([]rune(a.Name)) > 60 || strings.ContainsFunc(a.Name, unicode.IsControl) {
+		return fmt.Errorf("the name must be at most 60 characters, on one line")
+	}
+	if len(a.VMs) == 0 {
+		return fmt.Errorf("choose the VMs that share %s", a.IP)
 	}
 	return nil
 }

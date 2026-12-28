@@ -80,6 +80,10 @@ The message says why: the address isn't in one of the host's networks,
 another VM uses it, or something on the network already answers at it.
 On a remote host, Local IP also needs GODockerHV installed there.
 
+**A cluster's or listener's address works only from the VMs.**
+The host doesn't know an address that moves between VMs until you add it;
+see [Shared addresses](07-networks.md#shared-addresses).
+
 **A Local IP guest can't reach anything.**
 In the guest, check the static address, netmask, gateway and DNS on the
 card with the MAC the dialog showed. The 10.0.2.x card must have **no

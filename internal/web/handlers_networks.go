@@ -289,6 +289,15 @@ func (s *Server) checkLocalIP(ctx context.Context, node vm.Node, cli *client.Cli
 			return host.Uplink{}, http.StatusConflict, fmt.Errorf("%s is already used by VM %s", ips[0].IP, o)
 		}
 	}
+	shared, err := docker.SharedAddresses(ctx, cli)
+	if err != nil {
+		return host.Uplink{}, http.StatusInternalServerError, err
+	}
+	for _, a := range shared {
+		if a.IP == ips[0].IP {
+			return host.Uplink{}, http.StatusConflict, fmt.Errorf("%s is a shared address of %s", a.IP, strings.Join(a.VMs, ", "))
+		}
+	}
 	var inUse bool
 	if node.IsLocal() {
 		inUse = host.AddressInUse(ip, uplink.Iface)

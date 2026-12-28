@@ -293,6 +293,24 @@ func runNetd() {
 	if err != nil {
 		log.Fatalf("creating Docker client: %v", err)
 	}
+	// Run by the app inside the container; the loop itself has no arguments.
+	if args := os.Args[2:]; len(args) == 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var err error
+		switch args[0] {
+		case docker.NetdSetShared:
+			err = netd.SetShared(ctx, cli, netd.StatePath("/state"), docker.SharedAddressesFile, args[1])
+		case docker.NetdRemoveShared:
+			err = netd.RemoveShared(ctx, cli, netd.StatePath("/state"), docker.SharedAddressesFile, args[1])
+		default:
+			err = fmt.Errorf("unknown netd command %q", args[0])
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	log.Printf("DockerHV netd %s starting", appVersion())
 	if err := netd.Run(context.Background(), cli, "/state"); err != nil {
 		log.Fatal(err)

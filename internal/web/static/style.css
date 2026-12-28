@@ -1532,3 +1532,24 @@ dialog .vm-stacks-list select {
   border-radius: 3px;
   color: var(--accent);
 }
+
+#shared-addresses {
+  margin: 0.8rem 0 0;
+}
+#shared-vms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  margin: 0.5rem 0 0;
+}
+#shared-vms label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin: 0;
+}
+#shared-vms input {
+  display: inline-block;
+  width: auto;
+  margin: 0;
+}

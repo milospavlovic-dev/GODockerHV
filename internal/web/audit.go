@@ -36,6 +36,8 @@ var auditActions = map[string]string{
 	"POST /api/vms/{name}/network":                  "Change VM network",
 	"POST /api/networks":                            "Create network",
 	"DELETE /api/networks/{name}":                   "Delete network",
+	"PUT /api/shared-addresses/{ip}":                "Set shared address",
+	"DELETE /api/shared-addresses/{ip}":             "Remove shared address",
 	"POST /api/nodes":                               "Add host",
 	"POST /api/nodes/{name}":                        "Change host",
 	"DELETE /api/nodes/{name}":                      "Remove host",

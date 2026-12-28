@@ -24,6 +24,16 @@ func (s *Server) resolveNode(name string) (vm.Node, error) {
 	return vm.Node{}, fmt.Errorf("node %q not found", name)
 }
 
+// localNode returns this host and its Docker client.
+func (s *Server) localNode() (vm.Node, *client.Client, error) {
+	node, err := s.resolveNode("")
+	if err != nil {
+		return vm.Node{}, nil, err
+	}
+	cli, err := s.clients.Get(node.Name, node.SSHHost, node.Password)
+	return node, cli, err
+}
+
 // resolveVMNode finds which configured node has a container named name, by
 // asking each node's own Docker daemon — the local node first (the
 // overwhelmingly common case, and the only one that never costs a network

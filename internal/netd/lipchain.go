@@ -7,14 +7,14 @@ import (
 	"strings"
 )
 
-// lipChain decides what may leave the routed bridge: only a Local IP VM's
-// own address, and only through its own uplink. Everything else a guest
-// sends (another LAN address, a Docker-range or any other made-up source)
-// is dropped; without it Docker's own FORWARD rules pass anything coming
-// from the bridge, and the host's loose rp_filter (often all=2, which
-// outranks a stricter per-interface value) doesn't stop it either.
-// It is netd's own chain, so netd alone decides its order, which the
-// shared DOCKER-USER (rules inserted at the top) can't promise.
+// lipChain decides what may leave the routed bridge: only the Local IP
+// VMs' own and shared addresses, each only through its own uplink.
+// Everything else a guest sends (another LAN address, a Docker-range or any
+// other made-up source) is dropped; without it Docker's own FORWARD rules
+// pass anything coming from the bridge, and the host's loose rp_filter
+// (often all=2, which outranks a stricter per-interface value) doesn't stop
+// it either. It is netd's own chain, so netd alone decides its order, which
+// the shared DOCKER-USER (rules inserted at the top) can't promise.
 const lipChain = "GODOCKERHV-LIP"
 
 // ChainWanted lists lipChain's rules as `iptables -S` prints them.

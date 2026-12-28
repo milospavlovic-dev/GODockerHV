@@ -1,6 +1,7 @@
 import { loadSession, session } from "./session.js";
 import { initSections, poll } from "./host-sections.js";
 import { reloadNetworkList } from "./dialogs/networks.js";
+import "./dialogs/shared-addresses.js";
 import "./dialogs/hosts.js";
 import "./dialogs/clean.js";
 import "./dialogs/netmap.js";

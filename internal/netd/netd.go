@@ -34,9 +34,9 @@ func Run(ctx context.Context, cli *client.Client, stateDir string) error {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return fmt.Errorf("iptables not found in the image: rebuild the hypervisor image")
 	}
-	statePath := filepath.Join(stateDir, "sysctl.json")
+	statePath := StatePath(stateDir)
 	reconcile := func(why string) {
-		if err := Reconcile(ctx, cli, statePath); err != nil {
+		if err := Reconcile(ctx, cli, statePath, docker.SharedAddressesFile); err != nil {
 			log.Printf("reconcile (%s): %v", why, err)
 		}
 	}
@@ -75,12 +75,34 @@ func Run(ctx context.Context, cli *client.Client, stateDir string) error {
 	}
 }
 
-// Reconcile brings the host in line with the running "Local IP" VMs.
-func Reconcile(ctx context.Context, cli *client.Client, statePath string) error {
-	entries, err := runningEntries(ctx, cli)
+// StatePath is the file with the original sysctl values in stateDir.
+func StatePath(stateDir string) string {
+	return filepath.Join(stateDir, "sysctl.json")
+}
+
+// Reconcile brings the host in line with the running "Local IP" VMs and
+// their shared addresses. A failed step is logged, the rest still runs,
+// and the first failure is returned.
+func Reconcile(ctx context.Context, cli *client.Client, statePath, sharedPath string) error {
+	unlock, err := lockState(statePath)
 	if err != nil {
 		return err
 	}
+	defer unlock()
+	ifaces, err := host.LocalIfaces()
+	if err != nil {
+		return err
+	}
+	entries, err := runningEntries(ctx, cli, ifaces)
+	if err != nil {
+		return err
+	}
+	// The VMs' own addresses must not depend on this file.
+	shared, err := loadShared(sharedPath)
+	if err != nil {
+		log.Printf("shared addresses left out: %v", err)
+	}
+	entries = append(entries, sharedEntries(shared, entries, ifaces)...)
 
 	state := loadState(statePath)
 	cur := readSysctl
@@ -105,44 +127,45 @@ func Reconcile(ctx context.Context, cli *client.Client, statePath string) error 
 	if err != nil {
 		return err
 	}
+	var failed error
 	// The chain first: the DOCKER-USER rule jumping to it fails without it.
 	// Its steps depend on each other (rules are deleted by position), so the
 	// first failure ends them; the next pass plans again from what is there.
 	for _, c := range PlanChain(ChainWanted(entries), owned.Chain, owned.ChainExists) {
-		if !run(ctx, c) {
+		if err := run(ctx, c); err != nil {
+			failed = err
 			break
 		}
 	}
 	for _, c := range cmds {
-		run(ctx, c)
+		if err := run(ctx, c); err != nil && failed == nil {
+			failed = err
+		}
 	}
-	return nil
+	return failed
 }
 
 // run runs one command and logs it. iptables waits for the xtables lock
 // (-w) instead of failing while dockerd holds it.
-func run(ctx context.Context, c []string) bool {
+func run(ctx context.Context, c []string) error {
 	args := c[1:]
 	if c[0] == "iptables" {
 		args = append([]string{"-w"}, args...)
 	}
 	out, err := exec.CommandContext(ctx, c[0], args...).CombinedOutput()
 	if err != nil {
-		log.Printf("%s: %v: %s", strings.Join(c, " "), err, strings.TrimSpace(string(out)))
-		return false
+		err = fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, strings.TrimSpace(string(out)))
+		log.Print(err)
+		return err
 	}
 	log.Print(strings.Join(c, " "))
-	return true
+	return nil
 }
 
-func runningEntries(ctx context.Context, cli *client.Client) ([]Entry, error) {
+func runningEntries(ctx context.Context, cli *client.Client, ifaces []host.Iface) ([]Entry, error) {
 	list, err := cli.ContainerList(ctx, container.ListOptions{Filters: filters.NewArgs(filters.Arg("label", docker.LabelLocalIP))})
 	if err != nil {
 		return nil, fmt.Errorf("listing Local IP containers: %w", err)
-	}
-	ifaces, err := host.LocalIfaces()
-	if err != nil {
-		return nil, err
 	}
 	var entries []Entry
 	taken := map[string]string{}
@@ -222,6 +245,10 @@ func saveState(path string, state map[string]string) error {
 	if err != nil {
 		return err
 	}
+	return replaceFile(path, b)
+}
+
+func replaceFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
