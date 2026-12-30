@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/strslice"
 	"github.com/docker/docker/client"
@@ -408,6 +410,7 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 
 	hostConfig := &container.HostConfig{
 		Binds:        binds,
+		Mounts:       clockMounts(req.OSType),
 		PortBindings: portBindings,
 		Resources: container.Resources{
 			Devices: []container.DeviceMapping{
@@ -464,17 +467,19 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 	}
 
 	stopTimeout := docker.StopTimeoutSeconds
-	resp, err := cli.ContainerCreate(ctx,
-		&container.Config{
-			Image:        docker.ManagedImage,
-			Cmd:          []string{"/bin/bash", "/data/start.sh"},
-			ExposedPorts: exposedPorts,
-			Labels:       labels,
-			StopTimeout:  &stopTimeout,
-		},
-		hostConfig,
-		networkingConfig, nil, req.Name,
-	)
+	config := &container.Config{
+		Image:        docker.ManagedImage,
+		Cmd:          []string{"/bin/bash", "/data/start.sh"},
+		ExposedPorts: exposedPorts,
+		Labels:       labels,
+		StopTimeout:  &stopTimeout,
+	}
+	resp, err := cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, req.Name)
+	if err != nil && len(hostConfig.Mounts) > 0 && strings.Contains(err.Error(), hostZoneFile) {
+		// A host without the file is on UTC, as the container is by itself.
+		hostConfig.Mounts = nil
+		resp, err = cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, req.Name)
+	}
 	if err != nil {
 		return "", fmt.Errorf("creating container: %w", err)
 	}
@@ -509,6 +514,20 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 	}
 
 	return req.Name, nil
+}
+
+const hostZoneFile = "/etc/localtime"
+
+// clockMounts gives a Windows VM's container the time zone of its host.
+// Windows reads the hardware clock as local time and QEMU's
+// `-rtc base=localtime` follows the container's zone, which is UTC in the
+// image: the guest would start hours off, too far for Kerberos. A Mount, not
+// a Bind: Docker would make a directory on a host that lacks the file.
+func clockMounts(osType string) []mount.Mount {
+	if osType != "Windows" {
+		return nil
+	}
+	return []mount.Mount{{Type: mount.TypeBind, Source: hostZoneFile, Target: hostZoneFile, ReadOnly: true}}
 }
 
 // prepareCloudVM writes the cloud-init seed and makes the boot disk from

@@ -1,6 +1,8 @@
 #!/bin/bash
 exec 2>&1
 
+echo "[INFO] The VM clock starts at $(date '+%F %T %Z'), the local time of the host."
+
 echo "[INFO] Creating working directories..."
 mkdir -p /win_data/swtpm-state
 

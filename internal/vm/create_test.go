@@ -69,3 +69,13 @@ func TestCreateRejectsTamperedMetaBeforeTouchingDisk(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyWindowsGetsTheHostTimeZone(t *testing.T) {
+	m := clockMounts("Windows")
+	if len(m) != 1 || m[0].Source != "/etc/localtime" || m[0].Target != "/etc/localtime" || !m[0].ReadOnly {
+		t.Errorf("Windows: %+v", m)
+	}
+	if m := clockMounts("Linux"); m != nil {
+		t.Errorf("Linux keeps UTC: %+v", m)
+	}
+}

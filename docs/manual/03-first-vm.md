@@ -73,6 +73,11 @@ console, RDP and SSH through its ports. For other networks, see
   setup.
 - For RDP, turn on Remote Desktop inside Windows, then connect to
   `127.0.0.1:<RDP port>` from this machine.
+- The VM's clock starts at the local time of the host, as Windows expects;
+  pick the same time zone in Windows. A VM made by an older version can be
+  hours off after a start: **Modify** → **Save** puts it right. If you have set `RealTimeIsUniversal` in the
+  registry of the guest because of that, delete that value first, or the
+  clock will be off the other way.
 
 ### Linux guests
 
