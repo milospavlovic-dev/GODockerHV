@@ -9,7 +9,8 @@ const templateEl = document.getElementById("host-section-template");
 const localHostActionsEl = document.getElementById("local-host-actions");
 const imageBarEl = document.getElementById("image-bar");
 
-let polling = true;
+let round = null; // the poll under way
+let again = false;
 export let lastVMs = [];
 let lastStacks = [];
 let sections = [];
@@ -75,8 +76,29 @@ function matchAllHostBarHeights() {
   document.querySelectorAll(".host-bar").forEach((el) => (el.style.minHeight = height));
 }
 
-export async function poll() {
-  if (!polling) return;
+// poll refreshes everything; asked for while a round is under way (an
+// action just finished), it does one more round after it. One round at a
+// time: a host that doesn't answer makes them slow, and they would pile up.
+export function poll() {
+  if (round) {
+    again = true;
+    return round;
+  }
+  round = pollOnce().finally(() => {
+    round = null;
+    if (!again) return;
+    again = false;
+    poll();
+  });
+  return round;
+}
+
+// pollTick is the periodic refresh: not needed while a round is under way.
+export function pollTick() {
+  if (!round) poll();
+}
+
+async function pollOnce() {
   try {
     lastVMs = await callAPIJSON("/api/vms", POLL);
   } catch (err) {

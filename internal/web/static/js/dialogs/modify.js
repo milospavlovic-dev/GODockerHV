@@ -5,7 +5,7 @@
 // created the next time the VM actually starts.
 import { showAlert } from "./notice.js";
 import { callAPI, callAPIJSON } from "../api.js";
-import { escapeHtml, normalizeDiskSize, renderRemovableList } from "../format.js";
+import { escapeHtml, normalizeDiskSize, renderRemovableList, vmURL } from "../format.js";
 import { poll } from "../host-sections.js";
 
 const modifyDialog = document.getElementById("modify-dialog");
@@ -21,9 +21,9 @@ const modifyCancelBtn = document.getElementById("modify-cancel-btn");
 const modifyOsLabelEl = document.getElementById("modify-os-label");
 const modifyOsHintEl = document.getElementById("modify-os-hint");
 
-let modifyVmName = null;
+let modifyVm = null;
 let modifyIsoFiles = [];
-let modifyExtraDiskSizes = [];
+let modifyExtraDisks = []; // {size, index}: index is the N of the disk's dataN file, 0 for a new disk
 
 function renderModifyIsoList() {
   renderRemovableList(modifyIsoListEl, modifyIsoFiles, renderModifyIsoList);
@@ -37,24 +37,26 @@ document.getElementById("modify-add-iso-btn").addEventListener("click", () => {
 });
 
 function renderModifyExtraDiskList() {
-  renderRemovableList(modifyExtraDiskListEl, modifyExtraDiskSizes, renderModifyExtraDiskList);
+  renderRemovableList(modifyExtraDiskListEl, modifyExtraDisks, renderModifyExtraDiskList, (d) => (d.index ? `data${d.index}: ${d.size}` : `new: ${d.size}`));
 }
 
 document.getElementById("modify-add-extra-disk-btn").addEventListener("click", () => {
   const size = modifyExtraDiskSizeInput.value.trim();
   if (size) {
-    modifyExtraDiskSizes.push(normalizeDiskSize(size));
+    modifyExtraDisks.push({ size: normalizeDiskSize(size), index: 0 });
     modifyExtraDiskSizeInput.value = "";
     renderModifyExtraDiskList();
   }
 });
 
-export async function openModifyDialog(name) {
-  modifyVmName = name;
+export async function openModifyDialog(vm) {
+  const name = vm.name;
+  modifyVm = vm;
   modifyVmNameEl.textContent = name;
   modifyErrorEl.hidden = true;
   try {
-    const cfg = await callAPIJSON(`/api/vms/${encodeURIComponent(name)}/config`);
+    const cfg = await callAPIJSON(vmURL(vm, "/config"));
+    if (modifyVm !== vm) return;
     modifyForm.cores.value = cfg.cores;
     modifyForm.threads.value = cfg.threads;
     modifyForm.ram_gb.value = cfg.ram_gb;
@@ -63,10 +65,18 @@ export async function openModifyDialog(name) {
     const switchable = cfg.os_type === "Linux" || cfg.os_type === "Windows";
     modifyOsLabelEl.hidden = modifyOsHintEl.hidden = !switchable;
     if (switchable) modifyForm.os_type.value = cfg.os_type;
-    modifyExtraDiskSizes = [...(cfg.extra_disk_sizes || [])];
+    const index = cfg.extra_disk_index || [];
+    modifyExtraDisks = (cfg.extra_disk_sizes || []).map((size, i) => ({ size, index: index[i] || i + 1 }));
     renderModifyExtraDiskList();
 
-    const isoFilesAvailable = await callAPIJSON("/api/isos");
+    let isoFilesAvailable = [];
+    try {
+      isoFilesAvailable = await callAPIJSON(`/api/isos?node=${encodeURIComponent(vm.node)}`);
+    } catch (err) {
+      modifyErrorEl.textContent = `No ISO files to pick from: ${err.message}`;
+      modifyErrorEl.hidden = false;
+    }
+    if (modifyVm !== vm) return; // opened for another VM meanwhile
     modifyIsoPickerEl.innerHTML =
       `<option value="">-- select an ISO --</option>` +
       isoFilesAvailable.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
@@ -82,14 +92,15 @@ export async function openModifyDialog(name) {
 modifySaveBtn.addEventListener("click", async () => {
   if (!modifyForm.reportValidity()) return;
   try {
-    await callAPI(`/api/vms/${encodeURIComponent(modifyVmName)}/modify`, {
+    await callAPI(vmURL(modifyVm, "/modify"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         cores: Number(modifyForm.cores.value),
         threads: Number(modifyForm.threads.value),
         ram_gb: Number(modifyForm.ram_gb.value),
-        extra_disk_sizes: modifyExtraDiskSizes,
+        extra_disk_sizes: modifyExtraDisks.map((d) => d.size),
+        extra_disk_index: modifyExtraDisks.map((d) => d.index),
         iso_files: modifyIsoFiles,
         os_type: modifyOsLabelEl.hidden ? undefined : modifyForm.os_type.value,
       }),
@@ -97,7 +108,7 @@ modifySaveBtn.addEventListener("click", async () => {
     modifyDialog.close();
     poll();
   } catch (err) {
-    modifyErrorEl.textContent = `Failed to modify ${modifyVmName}: ${err.message}`;
+    modifyErrorEl.textContent = `Failed to modify ${modifyVm.name}: ${err.message}`;
     modifyErrorEl.hidden = false;
   }
 });

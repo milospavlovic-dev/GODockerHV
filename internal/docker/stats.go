@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/client"
@@ -17,7 +18,10 @@ import (
 type cpuSample struct {
 	totalUsage  uint64
 	systemUsage uint64
+	at          time.Time
 }
+
+const sampleMaxAge = 10 * time.Minute
 
 var (
 	cpuSamplesMu sync.Mutex
@@ -64,10 +68,17 @@ func computeCPUPercent(containerID string, cur container.StatsResponse) float64 
 	cpuSamplesMu.Lock()
 	defer cpuSamplesMu.Unlock()
 
+	now := time.Now()
+	for id, p := range cpuSamples {
+		if now.Sub(p.at) > sampleMaxAge {
+			delete(cpuSamples, id) // most likely the container is gone
+		}
+	}
 	prev, hadPrev := cpuSamples[containerID]
 	cpuSamples[containerID] = cpuSample{
 		totalUsage:  cur.CPUStats.CPUUsage.TotalUsage,
 		systemUsage: cur.CPUStats.SystemUsage,
+		at:          now,
 	}
 	if !hadPrev {
 		return 0
@@ -87,12 +98,4 @@ func computeCPUPercent(containerID string, cur container.StatsResponse) float64 
 		onlineCPUs = 1
 	}
 	return (cpuDelta / sysDelta) * onlineCPUs * 100.0
-}
-
-// forgetStats drops a removed container's previous sample so its map entry
-// doesn't linger forever after the container is gone.
-func forgetStats(containerID string) {
-	cpuSamplesMu.Lock()
-	delete(cpuSamples, containerID)
-	cpuSamplesMu.Unlock()
 }

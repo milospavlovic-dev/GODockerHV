@@ -221,7 +221,7 @@ func (s *Server) handleSetBackupSettings(w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	node, cli, err := s.resolveVMNode(r.Context(), name)
+	node, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return

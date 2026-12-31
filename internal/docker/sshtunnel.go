@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/docker/cli/cli/connhelper/commandconn"
 	cliassh "github.com/docker/cli/cli/connhelper/ssh"
@@ -47,12 +48,18 @@ func DialUnixThroughSSH(sshHost, password, path string) (net.Conn, error) {
 // every 3 s): noVNC fetches dozens of files at once, and a
 // new SSH login for each runs into sshd's MaxStartups (refused logins,
 // half the files failing).
-var passwordTunnels = &tunnelPool{clients: map[string]*ssh.Client{}}
+var passwordTunnels = &tunnelPool{clients: map[string]*ssh.Client{}, logins: map[string]*sync.Mutex{}}
 
 type tunnelPool struct {
-	mu      sync.Mutex
+	mu      sync.Mutex // guards the maps, never held during a login
 	clients map[string]*ssh.Client
+	logins  map[string]*sync.Mutex // one login per host at a time
 }
+
+// channelTimeout is how long a host may take to open a channel on its
+// pooled connection. One that went away without closing it would
+// otherwise hang the caller until the kernel gives up, minutes later.
+const channelTimeout = 10 * time.Second
 
 func (p *tunnelPool) dial(sp *cliassh.Spec, sshHost, password, network, addr string) (net.Conn, error) {
 	var conn net.Conn
@@ -87,7 +94,13 @@ func (p *tunnelPool) with(sp *cliassh.Spec, sshHost, password string, open func(
 		if client, err = p.client(sp, key, password); err != nil {
 			return err
 		}
-		if err = open(client); err == nil {
+		// Closing the connection is the only way to end a channel request.
+		dead := time.AfterFunc(channelTimeout, func() { p.forget(key, client) })
+		err = open(client)
+		if !dead.Stop() && err != nil {
+			return fmt.Errorf("%s does not answer: %w", sshHost, err)
+		}
+		if err == nil {
 			return nil
 		}
 		if _, isOpenErr := err.(*ssh.OpenChannelError); isOpenErr {
@@ -100,20 +113,28 @@ func (p *tunnelPool) with(sp *cliassh.Spec, sshHost, password string, open func(
 
 func (p *tunnelPool) client(sp *cliassh.Spec, key, password string) (*ssh.Client, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if c, ok := p.clients[key]; ok {
+	login := p.logins[key]
+	if login == nil {
+		login = &sync.Mutex{}
+		p.logins[key] = login
+	}
+	p.mu.Unlock()
+
+	login.Lock()
+	defer login.Unlock()
+	p.mu.Lock()
+	c := p.clients[key]
+	p.mu.Unlock()
+	if c != nil {
 		return c, nil
 	}
-	port := sp.Port
-	if port == "" {
-		port = "22"
-	}
-	addr := net.JoinHostPort(sp.Host, port)
-	c, err := ssh.Dial("tcp", addr, passwordClientConfig(sp.User, password, addr))
+	c, err := sshLogin(sp, password)
 	if err != nil {
-		return nil, fmt.Errorf("ssh dial: %w", err)
+		return nil, err
 	}
+	p.mu.Lock()
 	p.clients[key] = c
+	p.mu.Unlock()
 	return c, nil
 }
 

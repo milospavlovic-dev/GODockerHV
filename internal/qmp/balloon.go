@@ -19,13 +19,11 @@ const statsStale = 30 * time.Second
 // driver reporting (Windows without virtio-win's Balloon service, a VM made
 // before the device was in the template, or one still booting).
 func GuestMemory(path string, timeout time.Duration) (totalMB, usedMB uint64, ok bool) {
-	conn, err := Dial(path)
+	c, err := net.DialTimeout("unix", path, timeout)
 	if err != nil {
 		return 0, 0, false
 	}
-	defer conn.Close()
-	conn.c.SetDeadline(time.Now().Add(timeout))
-	return conn.guestMemory()
+	return GuestMemoryOver(c, timeout)
 }
 
 // GuestMemoryOver is GuestMemory over an already open connection to the

@@ -3,7 +3,7 @@
 // Upgrade k3s, kubeconfig, delete. Clusters made by the GODockerHV of a
 // remote host are listed too ("made on"); only that app changes their
 // nodes, upgrades or deletes them.
-import { callAPI, callAPIJSON } from "../api.js";
+import { callAPI, callAPIJSON, callAPIText, POLL } from "../api.js";
 import { escapeHtml } from "../format.js";
 import { askConfirm } from "./notice.js";
 import { poll } from "../host-sections.js";
@@ -48,6 +48,12 @@ const upSnap = document.getElementById("cluster-upgrade-snap");
 const upCancel = document.getElementById("cluster-upgrade-cancel");
 const upOk = document.getElementById("cluster-upgrade-ok");
 
+// Outside clustersList, which every refresh fills anew.
+const listError = document.createElement("p");
+listError.className = "error";
+listError.hidden = true;
+clustersList.before(listError);
+
 let refreshTimer = null;
 let lastList = [];
 let addCluster = null;
@@ -87,6 +93,12 @@ function renderClusters(list) {
     clustersList.innerHTML = `<p class="hint">No clusters yet. A cluster is a few VMs working as one: Kubernetes spreads your containers over them and restarts them elsewhere when a node goes down.</p>`;
     return;
   }
+  // What the user has open or scrolled stays that way.
+  const logs = new Map([...clustersList.querySelectorAll("details[open]")].map((d) => {
+    const pre = d.querySelector("pre");
+    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 20;
+    return [d.closest(".cluster-card").dataset.key, atEnd ? Infinity : pre.scrollTop];
+  }));
   clustersList.innerHTML = list.map((c) => {
     const key = clusterKey(c);
     const st = k8sStates.get(key);
@@ -108,7 +120,7 @@ function renderClusters(list) {
       ? `<p class="cluster-step">⏳ ${escapeHtml(job.step)}</p>`
       : failed ? `<p class="cluster-step error">${escapeHtml(job.error)}</p>` : "";
     const log = job && job.log && job.log.length
-      ? `<details><summary>Progress</summary><pre>${escapeHtml(job.log.join("\n"))}</pre></details>` : "";
+      ? `<details${logs.has(key) ? " open" : ""}><summary>Progress</summary><pre>${escapeHtml(job.log.join("\n"))}</pre></details>` : "";
     const kubeTitle = c.has_kubeconfig
       ? "The file kubectl, Lens or Headlamp use to reach this cluster. It gives full control of the cluster: keep it private."
       : "Ready once all nodes have joined";
@@ -141,9 +153,13 @@ function renderClusters(list) {
       </div>
     </div>`;
   }).join("");
+  for (const card of clustersList.querySelectorAll(".cluster-card")) {
+    const pre = card.querySelector("details[open] pre");
+    if (pre) pre.scrollTop = Math.min(logs.get(card.dataset.key), pre.scrollHeight);
+  }
 }
 
-async function loadStates(list) {
+async function loadStates(list, options) {
   await Promise.all(list.map(async (c) => {
     const server = c.nodes.find((n) => n.role === "server");
     const key = clusterKey(c);
@@ -152,37 +168,50 @@ async function loadStates(list) {
       return;
     }
     try {
-      k8sStates.set(key, await callAPIJSON(`/api/clusters/${encodeURIComponent(c.name)}/state${ownerQuery(c.owner)}`));
+      k8sStates.set(key, await callAPIJSON(`/api/clusters/${encodeURIComponent(c.name)}/state${ownerQuery(c.owner)}`, options));
     } catch (err) {
       k8sStates.set(key, { error: err.message });
     }
   }));
 }
 
-async function refresh() {
+let refreshes = 0;
+
+async function refresh(options) {
   clearTimeout(refreshTimer);
+  const mine = ++refreshes;
+  let wait = 10000;
   try {
-    const list = await callAPIJSON("/api/clusters");
+    const list = await callAPIJSON("/api/clusters", options);
+    if (mine !== refreshes) return;
+    if (listError.dataset.from === "refresh") showListError("");
     lastList = list;
     renderClusters(list);
-    await loadStates(list);
-    if (!clustersDialog.open) return;
+    await loadStates(list, options);
+    if (mine !== refreshes) return;
     renderClusters(list);
-    const busy = list.some((c) => c.job && c.job.running);
-    refreshTimer = setTimeout(refresh, busy ? 3000 : 10000);
+    if (list.some((c) => c.job && c.job.running)) wait = 3000;
   } catch (err) {
-    clustersList.innerHTML = `<p class="error">${escapeHtml(err.message)}</p>`;
+    if (mine !== refreshes) return;
+    showListError(err.message, "refresh");
   }
+  if (clustersDialog.open) refreshTimer = setTimeout(() => refresh(POLL), wait);
 }
 
-function showListError(err) {
-  clustersList.insertAdjacentHTML("afterbegin", `<p class="error">${escapeHtml(err.message)}</p>`);
+// An action's error stays until the next action, a failed refresh's until
+// one works.
+function showListError(msg, from = "action") {
+  if (from === "refresh" && !listError.hidden && listError.dataset.from === "action") return;
+  listError.textContent = msg;
+  listError.hidden = !msg;
+  listError.dataset.from = from;
 }
 
 clustersList.addEventListener("change", async (e) => {
   const box = e.target.closest("input[data-act=autostart]");
   if (!box) return;
   const card = box.closest(".cluster-card");
+  showListError("");
   box.disabled = true;
   try {
     await callAPI(`/api/clusters/${encodeURIComponent(card.dataset.name)}/autostart${ownerQuery(card.dataset.owner)}`, {
@@ -191,7 +220,7 @@ clustersList.addEventListener("change", async (e) => {
       body: JSON.stringify({ enabled: box.checked }),
     });
   } catch (err) {
-    showListError(err);
+    showListError(err.message);
   }
   await refresh();
   poll();
@@ -201,10 +230,20 @@ clustersList.addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
   const card = btn.closest(".cluster-card");
+  showListError("");
   const name = card.dataset.name;
   const q = ownerQuery(card.dataset.owner);
   if (btn.dataset.act === "kubeconfig") {
-    window.location.href = `/api/clusters/${encodeURIComponent(name)}/kubeconfig${q}`;
+    try {
+      const text = await callAPIText(`/api/clusters/${encodeURIComponent(name)}/kubeconfig${q}`);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "application/yaml" }));
+      a.download = `${name}.kubeconfig.yaml`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    } catch (err) {
+      showListError(err.message);
+    }
     return;
   }
   if (btn.dataset.act === "start" || btn.dataset.act === "stop") {
@@ -218,7 +257,7 @@ clustersList.addEventListener("click", async (e) => {
     try {
       await callAPI(`/api/clusters/${encodeURIComponent(name)}/${btn.dataset.act}${q}`, { method: "POST" });
     } catch (err) {
-      showListError(err);
+      showListError(err.message);
     }
     k8sStates.delete(card.dataset.key);
     await refresh();
@@ -243,7 +282,7 @@ clustersList.addEventListener("click", async (e) => {
     try {
       await callAPI(`/api/clusters/${encodeURIComponent(name)}/nodes/${encodeURIComponent(vmName)}`, { method: "DELETE" });
     } catch (err) {
-      showListError(err);
+      showListError(err.message);
     }
     await refresh();
     poll();
@@ -258,7 +297,7 @@ clustersList.addEventListener("click", async (e) => {
     try {
       await callAPI(`/api/clusters/${encodeURIComponent(name)}`, { method: "DELETE" });
     } catch (err) {
-      showListError(err);
+      showListError(err.message);
     }
     await refresh();
     poll();
@@ -266,7 +305,8 @@ clustersList.addEventListener("click", async (e) => {
 });
 
 clustersBtn.addEventListener("click", async () => {
-  clustersList.innerHTML = "";
+  clustersList.innerHTML = `<p class="hint">Loading…</p>`;
+  showListError("");
   k8sStates.clear();
   clustersDialog.showModal();
   await refresh();
@@ -331,6 +371,7 @@ newNodes.addEventListener("change", (e) => {
     renderRows();
     renderMode();
   }
+  if (e.target.dataset.f === "host") loadNewImages();
 });
 newNodes.addEventListener("click", (e) => {
   const rm = e.target.closest("button[data-remove]");
@@ -339,6 +380,7 @@ newNodes.addEventListener("click", (e) => {
   nodes.splice(Number(rm.dataset.remove), 1);
   renderRows();
   renderMode();
+  loadNewImages();
 });
 newAddAgent.addEventListener("click", () => {
   readRows();
@@ -347,32 +389,65 @@ newAddAgent.addEventListener("click", () => {
   renderRows();
   renderMode();
 });
-newMode.addEventListener("change", renderMode);
+newMode.addEventListener("change", () => {
+  renderMode();
+  loadNewImages();
+});
 newCancel.addEventListener("click", () => newDialog.close());
+
+let imageLoads = 0;
+
+// loadNewImages lists the cloud images, marked where a chosen host lacks one.
+async function loadNewImages() {
+  readRows();
+  const mine = ++imageLoads;
+  const chosen = [...new Set(nodes.map((n) => n.host))];
+  const lists = await Promise.all(chosen.map((h) =>
+    callAPIJSON(`/api/cloud-images?node=${encodeURIComponent(h)}`).catch((err) => ({ error: err.message }))));
+  if (mine !== imageLoads) return;
+  const failed = lists.find((l) => l.error);
+  showNewError(failed ? failed.error : "");
+  const keep = newImage.value;
+  const all = lists.find((l) => !l.error) || [];
+  newImage.innerHTML = all.map((i) => {
+    const missing = chosen.filter((h, k) => !lists[k].error && !lists[k].find((x) => x.key === i.key)?.downloaded);
+    const note = missing.length ? ` (download it first on ${missing.join(", ")}: New VM → Cloud image)` : "";
+    return `<option value="${escapeHtml(i.key)}">${escapeHtml(i.name + note)}</option>`;
+  }).join("");
+  if (all.some((i) => i.key === keep)) newImage.value = keep;
+}
+
+async function loadNewVersions() {
+  newVersion.innerHTML = `<option value="">loading…</option>`;
+  try {
+    const v = await callAPIJSON("/api/k3s-versions");
+    newVersion.innerHTML = `<option value="${escapeHtml(v.stable)}">${escapeHtml(v.stable)} (stable)</option>` +
+      (v.latest && v.latest !== v.stable ? `<option value="${escapeHtml(v.latest)}">${escapeHtml(v.latest)} (latest)</option>` : "");
+  } catch (err) {
+    newVersion.innerHTML = `<option value="">not available: ${escapeHtml(err.message)}</option>`;
+  }
+}
 
 clustersNewBtn.addEventListener("click", async () => {
   newForm.reset();
   showNewError("");
   try {
     hosts = (await callAPIJSON("/api/nodes")).map((n) => n.name);
-    const first = hosts.includes(LOCAL_NODE) ? LOCAL_NODE : hosts[0];
-    nodes = [
-      { host: first, cores: 2, ram_gb: 2, disk_gb: 20, ip: "" },
-      { host: first, cores: 2, ram_gb: 2, disk_gb: 20, ip: "" },
-    ];
-    renderRows();
-    renderMode();
-    const images = await callAPIJSON(`/api/cloud-images?node=${encodeURIComponent(first)}`);
-    newImage.innerHTML = images.map((i) => `<option value="${escapeHtml(i.key)}">${escapeHtml(i.name)}${i.downloaded ? "" : " (download it first: New VM → Cloud image)"}</option>`).join("");
-    newVersion.innerHTML = `<option value="">loading…</option>`;
-    newDialog.showModal();
-    const v = await callAPIJSON("/api/k3s-versions");
-    newVersion.innerHTML = `<option value="${escapeHtml(v.stable)}">${escapeHtml(v.stable)} (stable)</option>` +
-      (v.latest && v.latest !== v.stable ? `<option value="${escapeHtml(v.latest)}">${escapeHtml(v.latest)} (latest)</option>` : "");
   } catch (err) {
-    showNewError(err.message);
-    if (!newDialog.open) newDialog.showModal();
+    showListError(err.message);
+    return;
   }
+  const first = hosts.includes(LOCAL_NODE) ? LOCAL_NODE : hosts[0];
+  nodes = [
+    { host: first, cores: 2, ram_gb: 2, disk_gb: 20, ip: "" },
+    { host: first, cores: 2, ram_gb: 2, disk_gb: 20, ip: "" },
+  ];
+  renderRows();
+  renderMode();
+  newImage.innerHTML = "";
+  newDialog.showModal();
+  loadNewImages();
+  loadNewVersions();
 });
 
 newCreate.addEventListener("click", async () => {
@@ -451,6 +526,7 @@ async function openAddNode(c) {
   } catch (err) {
     showAddError(err.message);
   }
+  if (addCluster !== c) return;
   addHost.disabled = !lip;
   if (lip) {
     addForm.ip.value = nextAddress(c);
@@ -507,6 +583,7 @@ async function openUpgrade(name) {
   upDialog.showModal();
   try {
     const v = await callAPIJSON(`/api/clusters/${encodeURIComponent(name)}/upgrades`);
+    if (upCluster !== name) return; // opened for another cluster meanwhile
     upSnap.textContent = "k3s-" + v.current.replace("+", "-");
     if (!v.versions.length) {
       upCurrent.textContent = `The cluster runs k3s ${v.current}, the newest it can move to. Nothing to upgrade.`;
@@ -517,6 +594,7 @@ async function openUpgrade(name) {
     upVersion.innerHTML = v.versions.map((x, i) => `<option value="${escapeHtml(x)}">${escapeHtml(x)}${i === 0 && v.versions.length > 1 ? " (fixes only)" : ""}</option>`).join("");
     upOk.disabled = false;
   } catch (err) {
+    if (upCluster !== name) return;
     upCurrent.textContent = "";
     showUpError(err.message);
   }

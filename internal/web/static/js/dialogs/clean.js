@@ -45,9 +45,10 @@ export async function openCleanDialog(node) {
   try {
     st = await callAPIJSON(`/api/clean/status?node=${encodeURIComponent(node.name)}`);
   } catch (err) {
-    cleanStatusOutput.textContent = `Failed to load status: ${err.message}`;
+    if (currentNode === node) cleanStatusOutput.textContent = `Failed to load status: ${err.message}`;
     return;
   }
+  if (currentNode !== node) return; // opened for another host meanwhile
   const lines = [
     `Docker takes on this host:`,
     `  images ${size(st.images_mb)} (${st.images_total})   containers ${size(st.containers_mb)} (${st.containers_total})   volumes ${size(st.volumes_mb)}   build cache ${size(st.build_cache_mb)}`,
@@ -71,23 +72,28 @@ unusedEl.addEventListener("change", () => (unusedListEl.hidden = !unusedEl.check
 cleanCancelBtn.addEventListener("click", () => cleanDialog.close());
 
 cleanConfirmBtn.addEventListener("click", async () => {
+  const node = currentNode;
+  let result;
   cleanConfirmBtn.disabled = true;
   unusedRowEl.hidden = true;
   unusedListEl.hidden = true;
   cleanStatusOutput.textContent = "Cleaning…";
   cleanCancelBtn.textContent = "Close";
   try {
-    const q = `node=${encodeURIComponent(currentNode.name)}${unusedEl.checked ? "&unused=true" : ""}`;
+    const q = `node=${encodeURIComponent(node.name)}${unusedEl.checked ? "&unused=true" : ""}`;
     const r = await callAPIJSON(`/api/clean?${q}`, { method: "POST" });
     const lines = [
       `Removed ${r.containers_removed.length} container(s) and ${r.images_removed.length} image(s); ${size(r.space_reclaimed_mb)} freed.`,
       ...r.images_removed.map((i) => `  ${i}`),
     ];
     if (r.errors?.length) lines.push("", "Not removed:", ...r.errors.map((e) => `  ${e}`));
-    cleanStatusOutput.textContent = lines.join("\n");
+    result = lines.join("\n");
   } catch (err) {
-    cleanStatusOutput.textContent = `Failed: ${err.message}`;
+    result = `Failed: ${err.message}`;
   }
-  cleanConfirmBtn.hidden = true;
+  if (currentNode === node) {
+    cleanStatusOutput.textContent = result;
+    cleanConfirmBtn.hidden = true;
+  }
   poll();
 });

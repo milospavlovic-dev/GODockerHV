@@ -28,6 +28,7 @@ type VM struct {
 	VNCRawPort uint16 `json:"vnc_raw_port,omitempty"`
 	RDPPort    uint16 `json:"rdp_port,omitempty"`
 	SSHPort    uint16 `json:"ssh_port,omitempty"`
+	K8sAPIPort uint16 `json:"-"`
 	Autostart  bool   `json:"autostart"`
 	// From vm.json: start position after a host or Docker restart (0 =
 	// not ordered) and the seconds to wait before the next VM.
@@ -122,6 +123,10 @@ func ListVMs(ctx context.Context, cli *client.Client) ([]VM, error) {
 		if !ok {
 			continue // not one of ours
 		}
+		if isNew(c) {
+			settleNew(cli, c)
+			continue
+		}
 
 		vms = append(vms, VM{
 			Name:     containerName(c),
@@ -155,14 +160,14 @@ func ListVMs(ctx context.Context, cli *client.Client) ([]VM, error) {
 			if err != nil {
 				return
 			}
-			applyInspectDetails(&vms[idx], info)
+			applyInspectDetails(&vms[idx], info, !isRemote(cli))
 
 			// Stats are only meaningful (and only available) for a running
 			// container; skip the extra API round-trip for stopped VMs.
 			if vms[idx].Status != "running" {
 				return
 			}
-			stats, err := FetchStats(ctx, cli, vms[idx].Name)
+			stats, err := FetchStats(ctx, cli, id)
 			if err == nil {
 				vms[idx].CPUPercent = stats.CPUPercent
 				vms[idx].MemUsedMB = stats.MemUsedMB
@@ -199,7 +204,7 @@ func GetVM(ctx context.Context, cli *client.Client, name string) (VM, error) {
 		vm.LocalIP, vm.Cluster, vm.LocalGW = l[LabelLocalIP], l[LabelCluster], l[LabelLocalGateway]
 		vm.Template, vm.ACPIStop = l[LabelTemplate], l[LabelACPIStop] != ""
 	}
-	applyInspectDetails(&vm, info)
+	applyInspectDetails(&vm, info, !isRemote(cli))
 	return vm, nil
 }
 
@@ -212,7 +217,7 @@ func VMStates(ctx context.Context, cli *client.Client) (map[string]string, error
 	}
 	out := map[string]string{}
 	for _, c := range summaries {
-		if _, ok := sniffOSType(c.Mounts); ok {
+		if _, ok := sniffOSType(c.Mounts); ok && !isNew(c) {
 			out[containerName(c)] = c.State
 		}
 	}
@@ -223,7 +228,7 @@ func VMStates(ctx context.Context, cli *client.Client) (map[string]string, error
 // (restart policy, configured port bindings, and — by reading the VM's own
 // mounted start.sh/qcow2 files — its originally-allocated CPU/RAM/disk and
 // current disk usage) onto an already-identified VM.
-func applyInspectDetails(vm *VM, info types.ContainerJSON) {
+func applyInspectDetails(vm *VM, info types.ContainerJSON, local bool) {
 	if info.HostConfig == nil {
 		return
 	}
@@ -247,6 +252,8 @@ func applyInspectDetails(vm *VM, info types.ContainerJSON) {
 			vm.RDPPort = uint16(hostPort)
 		case "22":
 			vm.SSHPort = uint16(hostPort)
+		case "6443":
+			vm.K8sAPIPort = uint16(hostPort)
 		}
 	}
 
@@ -260,6 +267,11 @@ func applyInspectDetails(vm *VM, info types.ContainerJSON) {
 		}
 	}
 	vm.appDir, vm.diskDir = appDir, diskDir
+	if !local {
+		// These paths are the other host's; this one may have a VM of its
+		// own there. The caller reads them over SSH (ApplyRemoteDetails).
+		return
+	}
 	if appDir != "" && diskDir != "" {
 		if alloc, ok := readAllocation(appDir, diskDir, vm.Name); ok {
 			vm.Allocation = alloc

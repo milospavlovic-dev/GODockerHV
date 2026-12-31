@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ type CreateRequest struct {
 	ISOFiles       []string               `json:"iso_files"` // basenames, relative to ISORepo
 	DiskSize       string                 `json:"disk_size"`
 	ExtraDiskSizes []string               `json:"extra_disk_sizes"`
+	ExtraDiskIndex []int                  `json:"extra_disk_index,omitempty"` // N of each extra disk's <name>-dataN.qcow2; empty = 1, 2, 3…
 	Cores          int                    `json:"cores"`
 	Threads        int                    `json:"threads"`
 	RAMGB          int                    `json:"ram_gb"`
@@ -212,16 +214,38 @@ func DiskDirExists(ctx context.Context, cli *client.Client, node Node, name stri
 }
 
 // RemoveVMFiles deletes a VM's bookkeeping directory (start.sh, qmp.sock)
-// under node.VMsDir, and — if deleteDisk — also its disk directory under
-// node.DisksRoot. Mirrors handleDeleteVM's two-step "remove container, then
-// optionally wipe files" flow; errors are intentionally ignored here, same
-// as the direct os.RemoveAll calls this replaced (a missing directory on
-// either side is not a failure worth surfacing to the caller).
-func RemoveVMFiles(ctx context.Context, cli *client.Client, node Node, name string, deleteDisk bool) {
+// under node.VMsDir and, with deleteDisk, its disk directory: diskDir, the
+// one its container had mounted, or the one under node.DisksRoot when that
+// is "" or not the VM's own folder.
+func RemoveVMFiles(ctx context.Context, cli *client.Client, node Node, name, diskDir string, deleteDisk bool) error {
+	var errs []error
 	if deleteDisk {
-		newFileOps(ctx, cli, node, node.DisksRoot).RemoveAll(name)
+		root := node.DisksRoot
+		if path.IsAbs(diskDir) && path.Base(diskDir) == name {
+			root = path.Dir(diskDir)
+		}
+		errs = append(errs, removeTree(ctx, cli, node, root, name))
 	}
-	newFileOps(ctx, cli, node, node.VMsDir).RemoveAll(name)
+	errs = append(errs, removeTree(ctx, cli, node, node.VMsDir, name))
+	return errors.Join(errs...)
+}
+
+// removeTree removes a VM's folder below root. The container's root made
+// some of the files in it (the TPM's), which this app's user can't delete, so
+// what is left goes through a helper container.
+func removeTree(ctx context.Context, cli *client.Client, node Node, root, name string) error {
+	if root == "" || ValidateName(name) != nil {
+		return fmt.Errorf("the folder of %s was not deleted: its place on %s is not known", name, node.Name)
+	}
+	ops := newFileOps(ctx, cli, node, root)
+	err := ops.RemoveAll(name)
+	if err != nil && node.IsLocal() {
+		err = docker.RemoteRemoveAll(ctx, cli, root, name)
+	}
+	if err != nil {
+		return fmt.Errorf("deleting %s: %w", path.Join(root, name), err)
+	}
+	return nil
 }
 
 // ensureNetworkMAC generates req.NetworkMAC once (reused on every later
@@ -243,7 +267,39 @@ func ensureNetworkMAC(req *CreateRequest) error {
 // does not start) its Docker container — on node, which cli must already be
 // connected to (see internal/docker.ClientManager). Returns the container
 // name, same as the input Name, for convenience.
-func Create(ctx context.Context, cli *client.Client, node Node, networks []Network, req CreateRequest) (string, error) {
+func Create(ctx context.Context, cli *client.Client, node Node, networks []Network, req CreateRequest) (name string, err error) {
+	return create(ctx, cli, node, networks, req, req.Name)
+}
+
+// Replace makes a stopped VM's container anew from req. The VM keeps the
+// container and files it has until the new ones are complete.
+func Replace(ctx context.Context, cli *client.Client, node Node, networks []Network, req CreateRequest, autostart bool) error {
+	if err := errors.Join(ValidateCreateRequest(req), checkFolders(node)); err != nil {
+		return err
+	}
+	restoreFiles, err := SaveFiles(ctx, cli, node, req.Name)
+	if err != nil {
+		return err
+	}
+	newName := docker.NewContainerName(req.Name)
+	if _, err := create(ctx, cli, node, networks, req, newName); err != nil {
+		return errors.Join(err, restoreFiles())
+	}
+	if autostart {
+		if err := docker.SetAutostart(ctx, cli, newName, true); err != nil {
+			return errors.Join(fmt.Errorf("keeping start with system: %w", err), docker.RemoveNew(ctx, cli, req.Name), restoreFiles())
+		}
+	}
+	err = docker.SwapVM(ctx, cli, req.Name)
+	if errors.Is(err, docker.ErrNotSwapped) {
+		return errors.Join(err, docker.RemoveNew(ctx, cli, req.Name), restoreFiles())
+	}
+	return err
+}
+
+// create makes the container under the name container, which differs from
+// the VM's only in Replace.
+func create(ctx context.Context, cli *client.Client, node Node, networks []Network, req CreateRequest, containerName string) (name string, err error) {
 	// Recreate and network changes feed Create a vm.json read back from the
 	// node's disk, not wizard input; on a remote node that file is writable
 	// by whoever controls that host, so it gets the same check as the wizard.
@@ -255,6 +311,9 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 		return "", fmt.Errorf("unknown OS type %q", req.OSType)
 	}
 	if err := CheckNetworkKnown(networks, req.Network, node.Name); err != nil {
+		return "", err
+	}
+	if err := checkFolders(node); err != nil {
 		return "", err
 	}
 
@@ -275,6 +334,22 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 	// that into a QMP socket any local user could dial too. Root inside the
 	// container (the common no-userns-remap case) still bypasses this via
 	// DAC override, so it doesn't block anything Docker needs to do.
+	hadVMDir, err := vmFS.Exists(req.Name)
+	if err != nil {
+		return "", err
+	}
+	hadDiskDir, err := diskFS.Exists(req.Name)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		// Left behind, they would refuse the next try with the same name.
+		if err != nil && !hadVMDir && !hadDiskDir {
+			if rerr := RemoveVMFiles(context.WithoutCancel(ctx), cli, node, req.Name, "", true); rerr != nil {
+				err = errors.Join(err, rerr)
+			}
+		}
+	}()
 	if err := vmFS.MkdirAll(req.Name, 0o700); err != nil {
 		return "", fmt.Errorf("creating %s on node %s: %w", vmDir, node.Name, err)
 	}
@@ -302,8 +377,8 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 		RAMMB:    req.RAMGB * 1024,
 		UUID:     req.UUID,
 	}
-	for i, size := range req.ExtraDiskSizes {
-		data.ExtraDisks = append(data.ExtraDisks, render.ExtraDisk{Index: i + 1, Size: size})
+	for i, index := range req.diskIndex() {
+		data.ExtraDisks = append(data.ExtraDisks, render.ExtraDisk{Index: index, Size: req.ExtraDiskSizes[i]})
 	}
 	for i, f := range req.ISOFiles {
 		data.ISOFiles = append(data.ISOFiles, render.ISODrive{Index: i + 1, File: f})
@@ -466,6 +541,9 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 		}
 	}
 
+	if err := docker.RemoveNew(ctx, cli, req.Name); err != nil {
+		return "", err
+	}
 	stopTimeout := docker.StopTimeoutSeconds
 	config := &container.Config{
 		Image:        docker.ManagedImage,
@@ -474,15 +552,22 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 		Labels:       labels,
 		StopTimeout:  &stopTimeout,
 	}
-	resp, err := cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, req.Name)
+	resp, err := cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, containerName)
 	if err != nil && len(hostConfig.Mounts) > 0 && strings.Contains(err.Error(), hostZoneFile) {
 		// A host without the file is on UTC, as the container is by itself.
 		hostConfig.Mounts = nil
-		resp, err = cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, req.Name)
+		resp, err = cli.ContainerCreate(ctx, config, hostConfig, networkingConfig, nil, containerName)
 	}
 	if err != nil {
 		return "", fmt.Errorf("creating container: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			// Without its start.sh and vm.json it could not start, and it
+			// would keep the name.
+			cli.ContainerRemove(context.WithoutCancel(ctx), resp.ID, container.RemoveOptions{Force: true})
+		}
+	}()
 
 	if networkingConfig != nil {
 		if err := cli.NetworkConnect(ctx, "bridge", resp.ID, nil); err != nil {
@@ -514,6 +599,18 @@ func Create(ctx context.Context, cli *client.Client, node Node, networks []Netwo
 	}
 
 	return req.Name, nil
+}
+
+// checkFolders refuses a node with a folder missing: LoadConfig blanks one
+// that isn't there now (a share that isn't mounted), and Docker would only
+// say that the mount is invalid.
+func checkFolders(node Node) error {
+	for _, f := range []struct{ what, dir string }{{"disks", node.DisksRoot}, {"ISO", node.ISORepo}, {"VMs", node.VMsDir}} {
+		if f.dir == "" {
+			return fmt.Errorf("the %s folder of %s is not set or not there now (is its disk or share mounted?)", f.what, node.Name)
+		}
+	}
+	return nil
 }
 
 const hostZoneFile = "/etc/localtime"

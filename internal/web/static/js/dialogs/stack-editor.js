@@ -55,10 +55,11 @@ function lines(text) {
 }
 
 // JSON strings are valid YAML scalars, so every value is written quoted.
+// Compose would still replace $NAME in them; $$ is a plain $.
 export function composeFromForm({ service, image, ports, env, data }) {
   const out = ["services:", `  ${service}:`, `    image: ${JSON.stringify(image)}`, "    restart: unless-stopped"];
   if (ports.length) out.push("    ports:", ...ports.map((p) => `      - ${JSON.stringify(p)}`));
-  if (env.length) out.push("    environment:", ...env.map((e) => `      - ${JSON.stringify(e)}`));
+  if (env.length) out.push("    environment:", ...env.map((e) => `      - ${JSON.stringify(e.replaceAll("$", "$$$$"))}`));
   if (data) out.push("    volumes:", `      - ${JSON.stringify(`./data:${data}`)}`);
   return out.join("\n") + "\n";
 }
@@ -90,7 +91,10 @@ async function search() {
   }
 }
 
+let picks = 0;
+
 async function pick(name, li) {
+  const mine = ++picks;
   resultsEl.querySelectorAll("li").forEach((x) => x.classList.toggle("picked", x === li));
   imageEl.value = `${name}:latest`;
   const known = KNOWN_IMAGES[name];
@@ -102,10 +106,12 @@ async function pick(name, li) {
   try {
     tags = await callAPIJSON(`/api/images/tags?repo=${encodeURIComponent(name)}`);
   } catch (err) {
+    if (mine !== picks) return;
     tagEl.innerHTML = `<option>latest</option>`;
     showError(`Versions could not be read (${err.message}); latest is used, or type the tag after the name.`);
     return;
   }
+  if (mine !== picks) return; // another image was picked meanwhile
   if (!tags.includes("latest")) tags.unshift("latest");
   tagEl.innerHTML = "";
   for (const t of tags) tagEl.add(new Option(t, t));

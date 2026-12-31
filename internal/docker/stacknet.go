@@ -64,13 +64,26 @@ func staleNetworks(ctx context.Context, cli *client.Client, info types.Container
 	return stale, nil
 }
 
+// ErrNetworkGone says that the network carrying a VM's own LAN address was
+// deleted. Docker sets a MAC only when a container is created
+// (NetworkConnect ignores it), so joining the network again would give the
+// VM a new one: its container has to be made again instead.
+var ErrNetworkGone = errors.New("its Docker network was deleted")
+
+func checkOwnNetworks(name string, stale map[string]staleNet) error {
+	for _, n := range []string{LANNetworkName, RoutedNetworkName} {
+		if _, gone := stale[n]; gone {
+			return fmt.Errorf("%s can't start with its MAC address: %w (%s). Start it from the dashboard of GODockerHV, which makes the network and the container again", name, ErrNetworkGone, n)
+		}
+	}
+	return nil
+}
+
 // rejoinNetwork puts a container back on a network made again under the
-// same name. The MAC and a fixed address are kept: licenses inside a guest
-// may be bound to them.
+// same name, with its fixed address.
 func rejoinNetwork(ctx context.Context, cli *client.Client, netName, name string, old *network.EndpointSettings) error {
 	ep := &network.EndpointSettings{}
 	if old != nil {
-		ep.MacAddress = old.MacAddress
 		ep.IPAMConfig = old.IPAMConfig
 	}
 	if err := cli.NetworkConnect(ctx, netName, name, ep); err != nil {
@@ -95,6 +108,9 @@ func repairStaleNetworks(ctx context.Context, cli *client.Client, name string) e
 	}
 	stale, err := staleNetworks(ctx, cli, info)
 	if err != nil {
+		return err
+	}
+	if err := checkOwnNetworks(name, stale); err != nil {
 		return err
 	}
 	for netName, sn := range stale {
@@ -125,6 +141,9 @@ func SyncStackNetworks(ctx context.Context, cli *client.Client, name string, lin
 	}
 	stale, err := staleNetworks(ctx, cli, info)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkOwnNetworks(name, stale); err != nil {
 		return nil, err
 	}
 	want := map[string]bool{}

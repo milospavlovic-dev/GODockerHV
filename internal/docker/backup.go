@@ -247,7 +247,9 @@ zstd -dc "$a" | tar -C "$t" -xpf -
 odd=$(find "$t" \( \( ! -type f ! -type d \) -o \( -type f -perm /6000 \) \) -print -quit)
 [ -z "$odd" ] || { echo "the archive holds something that is not a plain file or folder, or a setuid/setgid file (${odd#"$t/"}), nothing was changed" >&2; exit 1; }
 [ -f "$t/$2/vm.json" ] || { echo "the archive holds no $2/vm.json, nothing was changed" >&2; exit 1; }
-if ! mv -T --exchange "$t/$2" "/disks/$6" 2>/dev/null; then
+if [ ! -e "/disks/$6" ]; then
+  mv "$t/$2" "/disks/$6"
+elif ! mv -T --exchange "$t/$2" "/disks/$6" 2>/dev/null; then
   mv "/disks/$6" "$o"
   mv "$t/$2" "/disks/$6" || { mv "$o" "/disks/$6"; exit 1; }
   rm -rf "$o"

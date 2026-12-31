@@ -1,6 +1,6 @@
 #!/bin/bash
 exec 2>&1
-
+{{template "early-stop"}}
 echo "[INFO] Creating working directories..."
 mkdir -p /lin_data/swtpm-state
 

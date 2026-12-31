@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"log"
 	"net"
 	"net/http"
@@ -75,11 +76,11 @@ func defaultTemplatesDir() string {
 // isn't installed or the daemon isn't reachable — a browser page instead of
 // a terminal-only log.Fatal, since a user launching via the .desktop icon
 // (no terminal attached) would otherwise see nothing at all.
-func dockerUnavailablePage(detail string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<!doctype html>
-<html><head><meta charset="utf-8"><title>DockerHV — Docker not available</title>
+func dockerUnavailablePage(w http.ResponseWriter, detail string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	fmt.Fprintf(w, `<!doctype html>
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>GODockerHV — Docker not available</title>
 <style>body{font-family:system-ui,sans-serif;max-width:640px;margin:3rem auto;padding:0 1rem;color:#333}
 code{background:#f4f4f5;padding:0.15rem 0.4rem;border-radius:3px}</style></head>
 <body>
@@ -92,9 +93,8 @@ code{background:#f4f4f5;padding:0.15rem 0.4rem;border-radius:3px}</style></head>
 <code>sudo systemctl start docker</code></p>
 <p>and that your user can reach it (in the <code>docker</code> group, or run as root):<br>
 <code>sudo usermod -aG docker $USER</code> (then log out and back in)</p>
-<p>Once fixed, reload this page or restart DockerHV.</p>
-</body></html>`, detail)
-	})
+<p>This page opens the dashboard by itself once Docker answers; after a change of groups, start GODockerHV again.</p>
+</body></html>`, html.EscapeString(detail))
 }
 
 func openBrowser(url string) {
@@ -184,19 +184,26 @@ func main() {
 	}
 	ln, err := net.Listen("tcp", bind)
 	if err != nil {
+		if !*service && !*noBrowser && alreadyRuns(addr) {
+			log.Printf("GODockerHV already runs on %s", addr)
+			openBrowser(addr)
+			return
+		}
 		log.Fatalf("failed to bind %s: %v", bind, err)
 	}
 
-	var handler http.Handler
-	var srv *web.Server
-	cli, err := docker.NewClient()
-	if err != nil {
-		log.Printf("could not create Docker client: %v", err)
-		handler = dockerUnavailablePage("Could not create a Docker client: " + err.Error())
-	} else if _, pingErr := cli.Ping(context.Background()); pingErr != nil {
-		log.Printf("Docker daemon not reachable: %v", pingErr)
-		handler = dockerUnavailablePage("The Docker daemon is not reachable: " + pingErr.Error())
-	} else {
+	httpSrv := &http.Server{ReadHeaderTimeout: 10 * time.Second}
+	start := func() (http.Handler, error) {
+		cli, err := docker.NewClient()
+		if err != nil {
+			return nil, fmt.Errorf("could not create a Docker client: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := cli.Ping(ctx); err != nil {
+			cli.Close()
+			return nil, fmt.Errorf("the Docker daemon is not reachable: %w", err)
+		}
 		if err := os.MkdirAll(*vmsDir, 0o755); err != nil {
 			log.Fatalf("could not create vms dir %s: %v", *vmsDir, err)
 		}
@@ -211,35 +218,41 @@ func main() {
 				log.Printf("updating %s: %v", docker.BackupHelperName, err)
 			}
 		}
-		srv = web.New(cli, *vmsDir, *configPath, *templatesDir, appVersion())
+		srv := web.New(cli, *vmsDir, *configPath, *templatesDir, appVersion())
 		if *service {
 			srv.EnableAuth(auth.UsersPath(*configPath), auth.AuditPath(*configPath))
 		}
-		handler = srv.Handler()
-		log.Printf("DockerHV %s listening on %s", appVersion(), addr)
+		// Actual tab close is reported immediately via navigator.sendBeacon to
+		// POST /api/shutdown (see static/js/main.js). This WatchIdle timeout is only a
+		// fallback for when that beacon doesn't arrive (browser crash, killed
+		// process, network loss) — it must stay well above the poll interval
+		// plus normal background-tab timer throttling, or an unfocused-but-open
+		// tab gets mistaken for a closed one and the server dies out from under
+		// the user.
+		if *idleTimeout > 0 {
+			go srv.WatchIdle(*idleTimeout, func() {
+				log.Printf("no browser activity for %s, shutting down", *idleTimeout)
+				httpSrv.Close()
+			})
+		}
+		log.Printf("GODockerHV %s listening on %s", appVersion(), addr)
+		return srv.Handler(), nil
+	}
+	app := &whenDocker{start: start}
+	if _, err := app.dashboard(); err != nil {
+		log.Print(err)
+		if !*noBrowser && *idleTimeout > 0 {
+			go app.closeUnused(5*time.Minute, func() { httpSrv.Close() })
+		}
 	}
 
 	if !*noBrowser {
 		go openBrowser(addr)
 	}
 
+	httpSrv.Handler = app
 	if !*service {
-		handler = web.LocalOnly(handler)
-	}
-	httpSrv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-
-	// Actual tab close is reported immediately via navigator.sendBeacon to
-	// POST /api/shutdown (see static/js/main.js). This WatchIdle timeout is only a
-	// fallback for when that beacon doesn't arrive (browser crash, killed
-	// process, network loss) — it must stay well above the poll interval
-	// plus normal background-tab timer throttling, or an unfocused-but-open
-	// tab gets mistaken for a closed one and the server dies out from under
-	// the user.
-	if srv != nil && *idleTimeout > 0 {
-		go srv.WatchIdle(*idleTimeout, func() {
-			log.Printf("no browser activity for %s, shutting down", *idleTimeout)
-			httpSrv.Close()
-		})
+		httpSrv.Handler = web.LocalOnly(app)
 	}
 
 	if tlsConfig != nil {
@@ -311,7 +324,7 @@ func runNetd() {
 		}
 		return
 	}
-	log.Printf("DockerHV netd %s starting", appVersion())
+	log.Printf("GODockerHV netd %s starting", appVersion())
 	if err := netd.Run(context.Background(), cli, "/state"); err != nil {
 		log.Fatal(err)
 	}
@@ -326,7 +339,7 @@ func runAutostart() {
 	if err != nil {
 		log.Fatalf("creating Docker client: %v", err)
 	}
-	log.Printf("DockerHV autostart %s starting", appVersion())
+	log.Printf("GODockerHV autostart %s starting", appVersion())
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	if err := autostart.Run(ctx, cli, "/state", docker.AutostartHostRoot); err != nil {

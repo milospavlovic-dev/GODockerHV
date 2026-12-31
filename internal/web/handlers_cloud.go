@@ -128,7 +128,9 @@ func (s *Server) handleDownloadCloudImage(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	finished := s.working()
 	go func() {
+		defer finished()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 		defer cancel()
 		err := docker.DownloadCloudImage(ctx, cli, node.DisksRoot, img.URL, img.SumsURL, img.Algo, img.File, func(done, total int64) {

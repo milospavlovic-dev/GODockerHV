@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"html"
 	"io/fs"
 	"log"
@@ -50,8 +51,14 @@ type Server struct {
 	cloud       cloudDownloads // cloud images being downloaded, per host
 	clusterJobs clusterJobs    // k8s clusters being made
 
+	busy atomic.Int64 // jobs and changing requests under way: WatchIdle waits for them
+
+	consoles atomic.Int64 // VM consoles open through handleConsole
+
 	jobsMu sync.Mutex
-	jobs   map[string]*vmJob // backup/restore per VM name (see handlers_backup.go)
+	jobs   map[string]*vmJob // backup/restore per jobKey (see handlers_backup.go)
+
+	stackActions sync.Map // the stacks an action runs on, by jobKey
 
 	backupStatusMu sync.Mutex
 	backupStatus   map[string]cachedBackupStatus // per node (see handlers_backupsched.go)
@@ -79,6 +86,7 @@ func New(cli *client.Client, vmsDir, configPath, templatesDir, version string) *
 	s.route("POST /api/logout", auth.RoleOperator, s.handleLogout)
 	s.route("GET /api/session", auth.RoleOperator, s.handleSession)
 	s.route("GET /vm/{name}/console/", auth.RoleOperator, s.handleConsole)
+	s.route("GET /node/{node}/vm/{name}/console/", auth.RoleOperator, s.handleConsole)
 	s.route("GET /{$}", auth.RoleOperator, func(w http.ResponseWriter, r *http.Request) {
 		data, err := staticFS.ReadFile("static/index.html")
 		if err != nil {
@@ -202,9 +210,9 @@ const shutdownGracePeriod = 3 * time.Second
 
 // consoleClosedGrace is the same for a closed console tab (it keeps the
 // desktop app up while open by pinging it, see static/js/console.js): long
-// enough for an open dashboard, which polls every 3 s, to show it is still
-// there.
-const consoleClosedGrace = 10 * time.Second
+// enough for an open dashboard to show it is still there. Browsers let a
+// tab hidden for a while run its timers only once a minute.
+const consoleClosedGrace = 75 * time.Second
 
 // handleShutdown lets the dashboard signal an intentional tab close (via
 // navigator.sendBeacon on pagehide/beforeunload) so the server usually
@@ -221,6 +229,9 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		time.Sleep(grace)
+		if s.consoles.Load() > 0 {
+			return // it asks again when it closes
+		}
 		if !time.Unix(0, s.lastSeen.Load()).After(beaconAt) {
 			s.lastSeen.Store(0)
 		}
@@ -297,34 +308,64 @@ func (s *Server) remoteApp(ctx context.Context, node vm.Node) (vm.RemoteApp, boo
 // tolerance as handleListOrphans. A remote node's allocation, network and
 // guest memory come over SSH (remoteVMDetails).
 func (s *Server) handleListVMs(w http.ResponseWriter, r *http.Request) {
+	nodes := vm.LoadNodes(s.configPath, s.vmsDir)
+	lists := make([][]docker.VM, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lists[i] = s.listedVMs(r.Context(), n)
+		}()
+	}
+	wg.Wait()
 	all := []docker.VM{}
-	for _, n := range vm.LoadNodes(s.configPath, s.vmsDir) {
-		cli, err := s.clients.Get(n.Name, n.SSHHost, n.Password)
-		if err != nil {
-			continue
-		}
-		vms, err := docker.ListVMs(r.Context(), cli)
-		if err != nil {
-			continue
-		}
-		if !n.IsLocal() {
-			s.remoteVMDetails(r.Context(), n, vms)
-		}
-		s.applyLastBackups(r.Context(), n.Name, cli, vms)
-		docker.MarkOutdated(r.Context(), cli, vms)
-		for i := range vms {
-			vms[i].Node = n.Name
-			if n.IsLocal() && vms[i].Status == "running" {
-				sock := filepath.Join(s.vmsDir, vms[i].Name, "qmp-stats.sock")
-				if total, used, ok := qmp.GuestMemory(sock, 300*time.Millisecond); ok {
-					vms[i].GuestMemTotalMB, vms[i].GuestMemUsedMB = total, used
-				}
-			}
-		}
-		all = append(all, vms...)
+	for _, l := range lists {
+		all = append(all, l...)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(all)
+}
+
+// remoteListTimeout is how long the VM table waits for a remote host that
+// doesn't answer; the other hosts' VMs are in the same reply.
+const remoteListTimeout = 10 * time.Second
+
+// listedVMs lists one host's VMs for the table, nothing when it can't be reached.
+func (s *Server) listedVMs(ctx context.Context, n vm.Node) []docker.VM {
+	cli, err := s.clients.GetSoon(n.Name, n.SSHHost, n.Password)
+	if err != nil {
+		return nil
+	}
+	if !n.IsLocal() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remoteListTimeout)
+		defer cancel()
+	}
+	vms, err := docker.ListVMs(ctx, cli)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The connection is dead: the next poll dials again, in the
+			// background (GetSoon).
+			s.clients.ForgetClient(cli)
+		}
+		return nil
+	}
+	if !n.IsLocal() {
+		s.remoteVMDetails(ctx, n, vms)
+	}
+	s.applyLastBackups(ctx, n.Name, cli, vms)
+	docker.MarkOutdated(ctx, cli, vms)
+	for i := range vms {
+		vms[i].Node = n.Name
+		if n.IsLocal() && vms[i].Status == "running" {
+			sock := filepath.Join(s.vmsDir, vms[i].Name, "qmp-stats.sock")
+			if total, used, ok := qmp.GuestMemory(sock, 300*time.Millisecond); ok {
+				vms[i].GuestMemTotalMB, vms[i].GuestMemUsedMB = total, used
+			}
+		}
+	}
+	return vms
 }
 
 // remoteVMDetails reads what a local VM's figures come from local files and
@@ -391,6 +432,12 @@ func (s *Server) Handler() http.Handler {
 	guarded := requireCSRFGuard(s.mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.lastSeen.Store(time.Now().UnixNano())
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			defer s.working()()
+		}
+		// No other site may show the dashboard in a frame and have the
+		// user click in it unknowingly.
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			// Answers include VNC passwords and VM configs: no cache,
 			// shared or not, may keep them.
@@ -427,6 +474,14 @@ func isLoopbackHost(hostport string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// working keeps WatchIdle from ending the app until the returned func is
+// called: a closed tab must not leave a VM shut down for a backup, or a
+// change half made.
+func (s *Server) working() func() {
+	s.busy.Add(1)
+	return func() { s.busy.Add(-1) }
+}
+
 // WatchIdle blocks until no request has been seen for timeout, then calls
 // onIdle. Intended to auto-shutdown once the browser that was polling this
 // server closes, so the port is freed without the user having to kill the
@@ -435,7 +490,7 @@ func (s *Server) WatchIdle(timeout time.Duration, onIdle func()) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		if time.Since(time.Unix(0, s.lastSeen.Load())) > timeout {
+		if s.busy.Load() == 0 && time.Since(time.Unix(0, s.lastSeen.Load())) > timeout {
 			onIdle()
 			return
 		}

@@ -31,7 +31,7 @@ func TestSharedAddressIsRoutedLikeAVMsOwn(t *testing.T) {
 		t.Fatalf("got %d entries, want 1 for both VMs", len(got))
 	}
 	all := append(vms, got...)
-	cmds, err := Plan(all, "dhv-routed", Owned{})
+	cmds, err := Plan(all, false, "dhv-routed", Owned{})
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -44,8 +44,8 @@ func TestSharedAddressIsRoutedLikeAVMsOwn(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, strings.Join(joined(cmds), "\n"))
 		}
 	}
-	if want := "-A GODOCKERHV-LIP -s 192.168.1.42/32 -o eth0 -j RETURN"; !contains(ChainWanted(all), want) {
-		t.Errorf("missing %q in %v", want, ChainWanted(all))
+	if want := "-A GODOCKERHV-LIP -s 192.168.1.42/32 -o eth0 -j RETURN"; !contains(ChainWanted(all, false, "dhv-routed"), want) {
+		t.Errorf("missing %q in %v", want, ChainWanted(all, false, "dhv-routed"))
 	}
 }
 

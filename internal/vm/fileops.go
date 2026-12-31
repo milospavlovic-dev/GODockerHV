@@ -2,11 +2,13 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 
 	"github.com/docker/docker/client"
 
+	"dockerhv/internal/atomicfile"
 	"dockerhv/internal/docker"
 )
 
@@ -47,7 +49,13 @@ func (l localFileOps) MkdirAll(relPath string, mode uint32) error {
 }
 
 func (l localFileOps) WriteFile(relPath string, content []byte, mode uint32) error {
-	return os.WriteFile(filepath.Join(l.root, relPath), content, os.FileMode(mode))
+	path := filepath.Join(l.root, relPath)
+	err := atomicfile.Write(path, content, os.FileMode(mode))
+	if errors.Is(err, os.ErrPermission) {
+		// The folder may belong to root while the file is ours.
+		return os.WriteFile(path, content, os.FileMode(mode))
+	}
+	return err
 }
 
 func (l localFileOps) ReadFile(relPath string) ([]byte, error) {

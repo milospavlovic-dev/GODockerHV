@@ -48,6 +48,9 @@ func TestStackState(t *testing.T) {
 	if s := stackState([]Container{{State: "exited"}, {State: "created"}}); s != "stopped" {
 		t.Errorf("none running = %q", s)
 	}
+	if s := stackState([]Container{{State: "restarting"}}); s != "partly" {
+		t.Errorf("a crashing container's stack = %q, want partly (it can be stopped)", s)
+	}
 	if s := stackState([]Container{{State: "running"}, {State: "restarting"}}); s != "partly" {
 		t.Errorf("one running = %q", s)
 	}

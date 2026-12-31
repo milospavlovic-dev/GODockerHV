@@ -1,4 +1,9 @@
-{{define "acpi-stop"}}QEMU_PID=$!
+{{define "early-stop"}}
+# As PID 1, bash without a trap never gets these signals: a stop asked for in
+# the first seconds would be lost and end in a SIGKILL of the running guest.
+# "acpi-stop" replaces this once QEMU runs.
+trap 'echo "[INFO] Stopped before the VM was up"; exit 0' TERM INT USR1
+{{end}}{{define "acpi-stop"}}QEMU_PID=$!
 
 # Docker stops a container with SIGTERM. Sent to QEMU itself it would quit at
 # once and the guest would lose power mid-write, so this script stays PID 1:

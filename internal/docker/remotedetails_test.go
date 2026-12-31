@@ -44,3 +44,15 @@ func TestApplyRemoteDetailsFillsAllocationAndNetwork(t *testing.T) {
 		t.Errorf("WIN1101 without vm.json got %+v", vms[1])
 	}
 }
+
+func TestRemoteExistsTakesOnlyAClearAnswer(t *testing.T) {
+	if ok, err := parseExists("x", "yes\n"); !ok || err != nil {
+		t.Errorf("yes: got %v, %v", ok, err)
+	}
+	if ok, err := parseExists("x", "no\n"); ok || err != nil {
+		t.Errorf("no: got %v, %v", ok, err)
+	}
+	if _, err := parseExists("x", ""); err == nil {
+		t.Errorf("an empty answer reads as an answer")
+	}
+}

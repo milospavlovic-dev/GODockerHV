@@ -2,6 +2,7 @@
 // place to look when a VM won't start. Refreshes while open. The same
 // dialog shows a stack's containers, with a picker when there are several.
 import { callAPIText, POLL } from "../api.js";
+import { vmURL } from "../format.js";
 
 const REFRESH_MS = 3000;
 
@@ -36,10 +37,10 @@ async function load(options) {
   if (atBottom) vmLogOutput.scrollTop = vmLogOutput.scrollHeight;
 }
 
-export function openVMLog(name) {
+export function openVMLog(vm) {
   vmLogPicker.hidden = true;
   vmLogNote.textContent = VM_NOTE;
-  show(name, `/api/vms/${encodeURIComponent(name)}/log`);
+  show(vm.name, vmURL(vm, "/log"));
 }
 
 function containerLogURL(node, name) {
@@ -63,6 +64,7 @@ async function show(title, url) {
   if (!vmLogDialog.open) vmLogDialog.showModal();
   vmLogOutput.scrollTop = vmLogOutput.scrollHeight;
   await load();
+  if (current !== url) return; // closed, or another log opened
   clearInterval(timer);
   timer = setInterval(() => load(POLL), REFRESH_MS);
 }

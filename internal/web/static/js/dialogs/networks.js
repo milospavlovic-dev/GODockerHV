@@ -64,6 +64,8 @@ export async function reloadNetworkList() {
 // made (a cluster made there keeps its network only there).
 const remoteNetworks = new Map();
 
+export const hasRemoteNetworks = (nodeName) => remoteNetworks.has(nodeName);
+
 export async function loadRemoteNetworks(nodeName) {
   try {
     remoteNetworks.set(nodeName, await callAPIJSON(`/api/networks?node=${encodeURIComponent(nodeName)}`));
@@ -79,10 +81,13 @@ export async function loadRemoteNetworks(nodeName) {
 // so on another host that choice is made in that host's own GODockerHV.
 export const REMOTE_LAN_LABEL = "Local network (set it in that host's own GODockerHV)";
 
-export function networkOptionsHTML(current, nodeName) {
+export function networkOptionsHTML(current, node) {
   const cur = current || "Docker";
-  const remote = remoteNetworks.has(nodeName);
-  const names = (remoteNetworks.get(nodeName) || lastNetworks).map((n) => n.name)
+  const remote = !!node.ssh_host;
+  if (remote && !remoteNetworks.has(node.name)) {
+    return `<option selected>${escapeHtml(cur)}</option>`; // its list isn't read yet
+  }
+  const names = (remote ? remoteNetworks.get(node.name) : lastNetworks).map((n) => n.name)
     .filter((n) => !remote || n !== "Local network");
   const lan = remote
     ? `<option value="Local network" disabled ${cur === "Local network" ? "selected" : ""}>${escapeHtml(REMOTE_LAN_LABEL)}</option>`

@@ -1,7 +1,7 @@
 // VM creation wizard — client-side stepper mirroring the bash app's WIZ_STEP
 // state machine (Locations -> System -> Media -> Disk -> Extra disks ->
 // CPU/RAM -> Ports -> Confirm), one <section data-step="N"> per step.
-import { callAPI, callAPIJSON } from "./api.js";
+import { callAPI, callAPIJSON, POLL } from "./api.js";
 import { escapeHtml, normalizeDiskSize, renderRemovableList } from "./format.js";
 import { poll } from "./host-sections.js";
 import { openBrowseDialog } from "./dialogs/browse.js";
@@ -144,16 +144,16 @@ function renderCloudImageState() {
   cloudDownloadBtn.hidden = false;
 }
 
-async function loadCloudImages() {
+async function loadCloudImages(options) {
   const keep = cloudImageSelect.value;
-  cloudImages = await callAPIJSON(`/api/cloud-images?node=${encodeURIComponent(wizardForm.node.value)}`);
+  cloudImages = await callAPIJSON(`/api/cloud-images?node=${encodeURIComponent(wizardForm.node.value)}`, options);
   cloudImageSelect.innerHTML = cloudImages
     .map((i) => `<option value="${escapeHtml(i.key)}">${escapeHtml(i.name)}</option>`).join("");
   if (keep && cloudImages.some((i) => i.key === keep)) cloudImageSelect.value = keep;
   renderCloudImageState();
   clearTimeout(cloudPollTimer);
   if (cloudImages.some((i) => i.download && i.download.running) && wizardDialog.open) {
-    cloudPollTimer = setTimeout(() => loadCloudImages().catch((err) => wizardShowError(err.message)), 2000);
+    cloudPollTimer = setTimeout(() => loadCloudImages(POLL).catch((err) => wizardShowError(err.message)), 2000);
   }
 }
 
@@ -213,6 +213,9 @@ async function wizardLoadMedia() {
   const options = `<option value="">-- select --</option>` +
     files.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
   isoPickerEl.innerHTML = options;
+  // Picked before the user went back and chose another host.
+  isoFiles = isoFiles.filter((f) => files.includes(f));
+  renderIsoList();
 }
 
 // Populates/relabels the Locations step for whichever host was picked in
@@ -280,6 +283,10 @@ function wizardBuildSummary() {
 
 // Per-step validation, mirroring each bash step_*() function's checks.
 async function wizardValidateStep(n) {
+  const fields = wizardForm.querySelectorAll(`section[data-step="${n}"] input, section[data-step="${n}"] select`);
+  for (const f of fields) {
+    if (f.offsetParent && !f.reportValidity()) return false;
+  }
   if (n === 1) {
     if (!wizardForm.name.value) {
       wizardShowError("VM name is required.");
@@ -454,6 +461,7 @@ export async function openWizard(nodeName) {
   extraDiskSizes = [];
   renderIsoList();
   renderExtraDiskList();
+  wizardShowStep(1);
   try {
     const nodes = await callAPIJSON("/api/nodes");
     wizardForm.node.innerHTML = nodes.map((n) => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}</option>`).join("");
@@ -461,6 +469,5 @@ export async function openWizard(nodeName) {
   } catch (err) {
     wizardShowError(`Failed to load hosts: ${err.message}`);
   }
-  wizardShowStep(1);
   wizardDialog.showModal();
 }

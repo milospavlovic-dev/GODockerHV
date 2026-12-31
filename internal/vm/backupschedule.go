@@ -2,12 +2,12 @@ package vm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/client"
 
@@ -20,6 +20,9 @@ import (
 type BackupSchedule struct {
 	Time string `json:"time"`
 	Days []int  `json:"days"`
+	// Since is when it was set: slots before it were never planned, so they
+	// are not missed either.
+	Since time.Time `json:"since,omitzero"`
 }
 
 var scheduleTimeRe = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
@@ -61,20 +64,19 @@ func SetBackupSchedule(configPath, vmsDir, nodeName string, sched *BackupSchedul
 		if err := ValidateBackupSchedule(*sched); err != nil {
 			return err
 		}
+		sched = &BackupSchedule{Time: sched.Time, Days: sched.Days, Since: time.Now()}
 	}
 	if nodeName == "" || nodeName == LocalNodeName {
-		cfg := rawConfig(configPath)
-		cfg.BackupSchedule = sched
-		return SaveConfig(configPath, cfg)
+		_, err := UpdateConfig(configPath, func(c *Config) {
+			// Saved again as it was: a slot under way stays wanted.
+			if old := c.BackupSchedule; old != nil && sched != nil && old.Time == sched.Time && slices.Equal(old.Days, sched.Days) {
+				return
+			}
+			c.BackupSchedule = sched
+		})
+		return err
 	}
-	nodes := LoadNodes(configPath, vmsDir)
-	for i := range nodes {
-		if nodes[i].Name == nodeName {
-			nodes[i].BackupSchedule = sched
-			return SaveNodes(configPath, nodes)
-		}
-	}
-	return fmt.Errorf("host %q not found", nodeName)
+	return UpdateNode(configPath, nodeName, func(n *Node) { n.BackupSchedule = sched })
 }
 
 // RemoteBackupScheduleSince is the first version whose binary has the
@@ -127,19 +129,11 @@ func SaveBackupSettings(ctx context.Context, cli *client.Client, node Node, name
 	if err := ValidateBackupSettings(b); err != nil {
 		return err
 	}
-	req, err := LoadMeta(ctx, cli, node, name)
-	if err != nil {
-		return fmt.Errorf("no saved config for %s: %w", name, err)
-	}
-	req.Backup = &b
-	data, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshaling vm.json: %w", err)
-	}
-	if err := newFileOps(ctx, cli, node, node.DisksRoot).WriteFile(name+"/vm.json", data, 0o644); err != nil {
-		return fmt.Errorf("writing vm.json of %s: %w", name, err)
-	}
-	return nil
+	_, err := updateMeta(ctx, cli, node, name, func(req *CreateRequest) error {
+		req.Backup = &b
+		return nil
+	})
+	return err
 }
 
 // PruneScheduled deletes a VM's oldest scheduled backups beyond keep. Run

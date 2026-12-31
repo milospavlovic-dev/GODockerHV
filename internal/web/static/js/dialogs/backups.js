@@ -5,6 +5,7 @@
 // polls their progress while it is open.
 import { ask, askConfirm, askText, showAlert } from "./notice.js";
 import { callAPI, callAPIJSON, POLL } from "../api.js";
+import { vmURL } from "../format.js";
 import { openBrowseDialog } from "./browse.js";
 import { isAdmin } from "../session.js";
 
@@ -55,11 +56,22 @@ const dayInputs = DAYS.map(([label, value]) => {
 const POLL_MS = 2000;
 
 let vmName = null;
+let vmRef = null; // the VM as the table has it: its name and host
 let nodeName = "";
 let state = null;
 let pollTimer = null;
 let folderFilled = false;
 let schedFilled = false;
+let ready = false;
+
+// Until the VM's own data is there, nothing here may be saved: the fields
+// would still hold the VM opened before.
+function setReady(on) {
+  ready = on;
+  for (const el of [folderInput, folderBrowseBtn, folderSaveBtn, schedHourSelect, schedMinuteSelect, ...dayInputs, schedSaveBtn, schedOffBtn, vmEnabledInput, vmMayStopInput, vmKeepInput, vmSaveBtn, backupNowBtn]) {
+    el.disabled = !on;
+  }
+}
 
 export function formatBytes(n) {
   if (!n) return "—";
@@ -196,6 +208,7 @@ function renderSched() {
 }
 
 function render() {
+  if (!ready) setReady(true);
   nodeName = state.node;
   folderLineEl.textContent = state.folder
     ? `Backup folder on ${state.host || state.node}: ${state.folder}`
@@ -213,12 +226,16 @@ function render() {
 }
 
 async function reload(poll = false) {
+  const vm = vmRef;
+  let answer;
   try {
-    state = await callAPIJSON(`/api/vms/${encodeURIComponent(vmName)}/backups`, poll ? POLL : undefined);
+    answer = await callAPIJSON(vmURL(vmRef, "/backups"), poll ? POLL : undefined);
   } catch (err) {
-    folderLineEl.textContent = `Failed to load backups: ${err.message}`;
+    if (vm === vmRef) folderLineEl.textContent = `Failed to load backups: ${err.message}`;
     return;
   }
+  if (vm !== vmRef) return; // opened for another VM meanwhile
+  state = answer;
   render();
   clearTimeout(pollTimer);
   if (jobRunning() && dialog.open) {
@@ -246,7 +263,7 @@ async function backupNow() {
     if (!(await askConfirm(`${vmName} is running. Shut it down for the backup and start it again afterwards?`, { title: "Back up now", ok: "Shut down and back up" }))) return;
     stop = true;
   }
-  startJob(`/api/vms/${encodeURIComponent(vmName)}/backups`, { stop });
+  startJob(vmURL(vmRef, "/backups"), { stop });
 }
 
 async function restoreBackup(b) {
@@ -272,13 +289,13 @@ async function restoreBackup(b) {
     }
   );
   if (backupFirst === null) return;
-  startJob(`/api/vms/${encodeURIComponent(vmName)}/backups/${encodeURIComponent(b.name)}/restore`, { backup_first: backupFirst === "yes" });
+  startJob(vmURL(vmRef, `/backups/${encodeURIComponent(b.name)}/restore`), { backup_first: backupFirst === "yes" });
 }
 
 async function deleteBackup(b) {
   if (!(await askConfirm(`Delete the backup ${b.name} for good?`, { title: "Delete backup", ok: "Delete", danger: true }))) return;
   try {
-    await callAPI(`/api/vms/${encodeURIComponent(vmName)}/backups/${encodeURIComponent(b.name)}`, { method: "DELETE" });
+    await callAPI(vmURL(vmRef, `/backups/${encodeURIComponent(b.name)}`), { method: "DELETE" });
   } catch (err) {
     showAlert(`Failed to delete: ${err.message}`);
   }
@@ -337,7 +354,7 @@ async function saveVMSettings() {
   }
   vmSaveBtn.disabled = true;
   try {
-    await postJSON(`/api/vms/${encodeURIComponent(vmName)}/backup-settings`, {
+    await postJSON(vmURL(vmRef, "/backup-settings"), {
       enabled: vmEnabledInput.checked,
       may_stop: vmMayStopInput.checked,
       keep,
@@ -351,8 +368,11 @@ async function saveVMSettings() {
   reload();
 }
 
-export function openBackupsDialog(name) {
+export function openBackupsDialog(vm) {
+  const name = vm.name;
+  vmRef = vm;
   vmName = name;
+  nodeName = vm.node;
   state = null;
   folderFilled = false;
   schedFilled = false;
@@ -363,6 +383,13 @@ export function openBackupsDialog(name) {
   warningsEl.textContent = "";
   jobEl.textContent = "";
   listEl.innerHTML = "";
+  folderInput.value = "";
+  schedHourSelect.value = "02";
+  schedMinuteSelect.value = "00";
+  for (const input of dayInputs) input.checked = true;
+  vmEnabledInput.checked = vmMayStopInput.checked = false;
+  vmKeepInput.value = 7;
+  setReady(false);
   dialog.showModal();
   reload();
 }

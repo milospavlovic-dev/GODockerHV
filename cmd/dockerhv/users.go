@@ -86,7 +86,9 @@ func runUser(args []string) error {
 		fmt.Printf("password of %s changed\n", name)
 		return nil
 	case "role":
-		if name == "" {
+		given := false
+		fs.Visit(func(f *flag.Flag) { given = given || f.Name == "role" })
+		if name == "" || !given {
 			return fmt.Errorf("%s", userUsage)
 		}
 		role, err := auth.ParseRole(*roleName)

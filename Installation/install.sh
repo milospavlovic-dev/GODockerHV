@@ -16,7 +16,8 @@
 # Usage: ./install.sh [--desktop|--service] [install-directory] [port]
 #   Without --desktop/--service it explains both modes and asks which one
 #   (in a terminal; without one it installs the desktop mode).
-#   default install directory: $HOME/GODockerHV
+#   default install directory: where it is installed now, else
+#   $HOME/GODockerHV
 #   default port: 7070 (asked interactively if not given and a terminal is
 #   attached; pass it explicitly for unattended installs)
 #   --desktop: the app for the machine you sit at (launcher, 127.0.0.1,
@@ -44,7 +45,7 @@ for a in "$@"; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL_DIR="${ARGS[0]:-$HOME/GODockerHV}"
+INSTALL_DIR="${ARGS[0]:-}"
 PORT="${ARGS[1]:-}"
 DESKTOP_FILE="$HOME/.local/share/applications/godockerhv.desktop"
 UNIT=/etc/systemd/system/godockerhv.service
@@ -94,6 +95,25 @@ MODES
   echo ""
 fi
 SERVICE="${SERVICE:-0}"
+
+# Re-installing without a folder given: the one it is in now, or the
+# settings next to the old program would seem to be gone.
+if [ -z "$INSTALL_DIR" ]; then
+  INSTALL_DIR="$HOME/GODockerHV"
+  for f in "$DESKTOP_FILE" "$UNIT"; do
+    [ -f "$f" ] || continue
+    EXISTING_DIR="$(sed -n 's/^Exec\(Start\)\{0,1\}=\(.*\)\/dockerhv --.*/\2/p' "$f" | head -1)"
+    [ -d "$EXISTING_DIR" ] && INSTALL_DIR="$EXISTING_DIR"
+  done
+fi
+# The launcher and the service need a full path, and take it unquoted.
+INSTALL_DIR="$(realpath -m -- "$INSTALL_DIR")"
+case "$INSTALL_DIR" in
+  *[[:space:]\"\'\\%\$\`]*)
+    echo "The install folder can't have spaces, quotes or any of \\ % \$ \` in its path: $INSTALL_DIR"
+    exit 1
+    ;;
+esac
 
 # Re-installing over an existing launcher? Suggest its current port instead
 # of always resetting back to 7070.
@@ -182,19 +202,26 @@ if [ "$SERVICE" = 1 ]; then
     pkill -x -u "$USER" -f "$INSTALL_DIR/dockerhv --port [0-9]*" 2>/dev/null || true
   fi
 
+  # What the admin added to the service (a certificate: --tls-cert,
+  # --tls-key) stays.
+  EXTRA=
+  if [ -f "$UNIT" ]; then
+    EXTRA="$(sed -n 's/^ExecStart=[^ ]* *//p' "$UNIT" | tail -1 | sed -E 's/(^| )--?service( |$)/ /; s/(^| )--?port[ =][0-9]+//; s/^ +//; s/ +$//')"
+    [ -n "$EXTRA" ] && echo "==> Keeping the service's own options: $EXTRA"
+  fi
+
   echo "==> Writing $UNIT (sudo)..."
   printf '%s\n' \
     "[Unit]" \
     "Description=GODockerHV (service mode: HTTPS + login)" \
-    "Requires=docker.service" \
     "After=docker.service network-online.target" \
-    "Wants=network-online.target" \
+    "Wants=docker.service network-online.target" \
     "" \
     "[Service]" \
     "User=$USER" \
     "Group=$(id -gn)" \
     "SupplementaryGroups=docker kvm" \
-    "ExecStart=$INSTALL_DIR/dockerhv --service --port $PORT" \
+    "ExecStart=$INSTALL_DIR/dockerhv --service --port $PORT${EXTRA:+ $EXTRA}" \
     "Restart=on-failure" \
     "RestartSec=5" \
     "" \
@@ -228,7 +255,7 @@ mkdir -p "$HOME/.local/share/applications"
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
-Name=DockerHV (Go)
+Name=GODockerHV
 Comment=QEMU/KVM VM manager running inside Docker — Go+web rewrite
 Exec=$INSTALL_DIR/dockerhv --port $PORT
 Icon=$INSTALL_DIR/icon.svg
@@ -255,5 +282,5 @@ fi
 
 echo ""
 echo "Done. Installed to: $INSTALL_DIR (port $PORT)"
-echo "Launch it from your application menu ('DockerHV (Go)'), or directly:"
+echo "Launch it from your application menu ('GODockerHV'), or directly:"
 echo "  $INSTALL_DIR/dockerhv --port $PORT"

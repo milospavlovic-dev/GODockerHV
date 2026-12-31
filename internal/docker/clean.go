@@ -64,7 +64,8 @@ func realTags(tags []string) []string {
 
 // cleanableStopped: a stopped container that is not a VM, not in a
 // compose stack (compose start brings those back) and not one of our
-// named helpers. Leftover unnamed job helpers are included.
+// named helpers. Unnamed job helpers are included; the caller checks that
+// nobody waits for them.
 func cleanableStopped(c types.Container) bool {
 	if c.State == "running" || c.State == "paused" || c.State == "restarting" {
 		return false
@@ -103,7 +104,7 @@ func GetCleanStatus(ctx context.Context, cli *client.Client) (CleanStatus, error
 	}
 	for _, c := range du.Containers {
 		st.ContainersMB += uint64(c.SizeRw) / mb
-		if cleanableStopped(*c) {
+		if cleanableStopped(*c) && (c.Labels[throwawayLabel] == "" || helperLeftOver(ctx, cli, *c)) {
 			st.Stopped = append(st.Stopped, CleanStopped{Name: containerName(*c), Image: c.Image})
 		}
 	}

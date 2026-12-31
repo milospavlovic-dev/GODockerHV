@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -103,8 +104,15 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		cancel()
 	}
 
-	nodes = append(nodes, node)
-	if err := vm.SaveNodes(s.configPath, nodes); err != nil {
+	err := vm.UpdateNodes(s.configPath, func(stored []vm.Node) ([]vm.Node, error) {
+		for _, n := range stored {
+			if strings.EqualFold(n.Name, node.Name) {
+				return nil, fmt.Errorf("a host named '%s' already exists", node.Name)
+			}
+		}
+		return append(stored, node), nil
+	})
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -150,26 +158,31 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := nodes[idx]
 	if body.SSHHost != "" {
 		if err := vm.ValidateSSHHost(body.SSHHost); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		updated.SSHHost = body.SSHHost
 	}
-	if body.Password != nil {
-		updated.Password = *body.Password
+	change := func(n *vm.Node) {
+		if body.SSHHost != "" {
+			n.SSHHost = body.SSHHost
+		}
+		if body.Password != nil {
+			n.Password = *body.Password
+		}
+		if body.DisksRoot != "" {
+			n.DisksRoot = body.DisksRoot
+		}
+		if body.ISORepo != "" {
+			n.ISORepo = body.ISORepo
+		}
+		if body.VMsDir != "" {
+			n.VMsDir = body.VMsDir
+		}
 	}
-	if body.DisksRoot != "" {
-		updated.DisksRoot = body.DisksRoot
-	}
-	if body.ISORepo != "" {
-		updated.ISORepo = body.ISORepo
-	}
-	if body.VMsDir != "" {
-		updated.VMsDir = body.VMsDir
-	}
+	updated := nodes[idx]
+	change(&updated)
 
 	if body.SSHHost != "" || body.Password != nil {
 		s.clients.Forget(name) // connection info changed — the cached client (if any) is stale
@@ -179,8 +192,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	nodes[idx] = updated
-	if err := vm.SaveNodes(s.configPath, nodes); err != nil {
+	if err := vm.UpdateNode(s.configPath, name, change); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -212,13 +224,10 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	kept := nodes[:0]
-	for _, n := range nodes {
-		if n.Name != name {
-			kept = append(kept, n)
-		}
-	}
-	if err := vm.SaveNodes(s.configPath, kept); err != nil {
+	err := vm.UpdateNodes(s.configPath, func(stored []vm.Node) ([]vm.Node, error) {
+		return slices.DeleteFunc(stored, func(n vm.Node) bool { return n.Name == name }), nil
+	})
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

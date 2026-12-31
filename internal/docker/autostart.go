@@ -33,6 +33,8 @@ var autostartSpec = helperSpec{
 func ensureAutostart(ctx context.Context, cli *client.Client, exe, build string) error {
 	return ensureHelper(ctx, cli, autostartSpec, exe, build, func(hc *container.HostConfig) {
 		hc.NetworkMode = "none"
+		// See ensureBackupHelper: it checks the locks of this host's app.
+		hc.PidMode = "host"
 		hc.Mounts = append(hc.Mounts, mount.Mount{
 			Type: mount.TypeBind, Source: "/", Target: AutostartHostRoot, ReadOnly: true,
 			BindOptions: &mount.BindOptions{Propagation: mount.PropagationRSlave},
@@ -63,10 +65,7 @@ func EnsureRemoteAutostart(ctx context.Context, cli *client.Client, sshHost, pas
 // RefreshAutostart replaces an existing autostart container that runs
 // another build; it never creates one.
 func RefreshAutostart(ctx context.Context, cli *client.Client, exe, version string) error {
-	if _, err := cli.ContainerInspect(ctx, AutostartContainerName); err != nil {
-		if client.IsErrNotFound(err) {
-			return nil
-		}
+	if _, exists, err := inspectHelper(ctx, cli, AutostartContainerName); !exists {
 		return err
 	}
 	return EnsureAutostart(ctx, cli, exe, version)

@@ -20,6 +20,7 @@ import (
 const (
 	labelComposeProject = "com.docker.compose.project"
 	labelComposeService = "com.docker.compose.service"
+	labelComposeOneoff  = "com.docker.compose.oneoff"
 	labelComposeDir     = "com.docker.compose.project.working_dir"
 	// HelpersStack is the group our own helper containers are listed under.
 	HelpersStack = "GODockerHV helpers"
@@ -278,19 +279,22 @@ func groupStacks(cs []Container) []Stack {
 	return out
 }
 
-// stackState is "running" when every container runs, "stopped" when none
-// does, else "partly".
+// stackState is "running" when every container runs, "stopped" when all are
+// off, else "partly" (also when one keeps restarting: it can be stopped).
 func stackState(cs []Container) string {
-	running := 0
+	running, off := 0, 0
 	for _, c := range cs {
-		if c.State == "running" {
+		switch c.State {
+		case "running":
 			running++
+		case "created", "exited", "dead", "removing":
+			off++
 		}
 	}
-	switch running {
-	case 0:
+	switch len(cs) {
+	case off:
 		return "stopped"
-	case len(cs):
+	case running:
 		return "running"
 	}
 	return "partly"
@@ -372,7 +376,8 @@ func ContainerAction(ctx context.Context, cli *client.Client, name, action strin
 }
 
 // StackAction runs action on every container of a stack at once; the
-// first error wins, the others still run.
+// first error wins, the others still run. A start is repeated for the ones
+// that failed as long as that helps.
 func StackAction(ctx context.Context, cli *client.Client, names []string, action string) error {
 	errs := make([]error, len(names))
 	var wg sync.WaitGroup
@@ -384,6 +389,16 @@ func StackAction(ctx context.Context, cli *client.Client, names []string, action
 		}()
 	}
 	wg.Wait()
+	// One that shares another's network can start only after it.
+	for again := action == "start"; again; {
+		again = false
+		for i, n := range names {
+			if errs[i] != nil {
+				errs[i] = ContainerAction(ctx, cli, n, action)
+				again = again || errs[i] == nil
+			}
+		}
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err

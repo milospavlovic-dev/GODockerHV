@@ -38,7 +38,7 @@ func contains(list []string, want string) bool {
 
 func TestPlanFromScratchAddsRouteRuleAndFirewall(t *testing.T) {
 	e := entry(t, "DEB", "192.168.1.11", "192.168.1.1", "eth0", "192.168.1.0/24")
-	cmds, err := Plan([]Entry{e}, "dhv-routed", Owned{})
+	cmds, err := Plan([]Entry{e}, false, "dhv-routed", Owned{})
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestPlanIsQuietWhenHostAlreadyMatches(t *testing.T) {
 			"-A DOCKER-USER -i dhv-routed -m comment --comment godockerhv-netd -j GODOCKERHV-LIP\n" +
 			"-A DOCKER-USER -j RETURN\n"),
 	}
-	cmds, err := Plan([]Entry{e}, "dhv-routed", owned)
+	cmds, err := Plan([]Entry{e}, false, "dhv-routed", owned)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestPlanRemovesEverythingOfAStoppedVMFirst(t *testing.T) {
 		Rules:    ParseRules("7100:\tfrom 192.168.1.11 lookup 7101\n"),
 		IPTables: ParseIPTables("-A DOCKER-USER -d 192.168.1.11/32 -i eth0 -o dhv-routed -m comment --comment godockerhv-netd -j ACCEPT\n"),
 	}
-	cmds, err := Plan(nil, "dhv-routed", owned)
+	cmds, err := Plan(nil, false, "dhv-routed", owned)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestPlanSharesOneTablePerUplinkAndGateway(t *testing.T) {
 		entry(t, "B", "192.168.1.12", "192.168.1.1", "eth0", "192.168.1.0/24"),
 		entry(t, "C", "10.20.0.7", "10.20.0.1", "vlan20", "10.20.0.0/16"),
 	}
-	cmds, err := Plan(es, "dhv-routed", Owned{})
+	cmds, err := Plan(es, false, "dhv-routed", Owned{})
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestBridgeChainLetsOutOnlyGuestAddressesThroughTheirUplink(t *testing.T) {
 		entry(t, "a", "192.168.1.11", "192.168.1.1", "eth0", "192.168.1.0/24"),
 		entry(t, "b", "10.0.5.20", "10.0.5.1", "eth1", "10.0.5.0/24"),
 	}
-	want := ChainWanted(es)
+	want := ChainWanted(es, false, "dhv-routed")
 	if want[len(want)-1] != "-A GODOCKERHV-LIP -j DROP" {
 		t.Fatalf("the chain doesn't end in DROP: %q", want)
 	}
@@ -210,7 +210,7 @@ func TestBridgeChainLetsOutOnlyGuestAddressesThroughTheirUplink(t *testing.T) {
 	if cmds := PlanChain(want, want, true); len(cmds) != 0 {
 		t.Errorf("an unchanged chain is touched:\n%s", oneString(cmds))
 	}
-	got = oneString(PlanChain(ChainWanted(es[:1]), want, true))
+	got = oneString(PlanChain(ChainWanted(es[:1], false, "dhv-routed"), want, true))
 	if !strings.HasPrefix(got, "iptables -I GODOCKERHV-LIP 1 -j DROP\n") || strings.Contains(got, "10.0.5.20") {
 		t.Errorf("a changed chain isn't rebuilt DROP first without the stopped VM:\n%s", got)
 	}
@@ -267,7 +267,7 @@ func TestBridgeChainSettlesAfterOnePassAndNeverOpens(t *testing.T) {
 	var chain []string
 	exists := false
 	for _, es := range [][]Entry{{a, b}, {a, b, c}, {b}, {a, c}} {
-		want := ChainWanted(es)
+		want := ChainWanted(es, false, "dhv-routed")
 		chain = applyChain(t, chain, exists, PlanChain(want, chain, exists))
 		exists = true
 		if !slices.Equal(chain, want) {
@@ -289,5 +289,47 @@ func TestChainExistsReadsTheWholeTable(t *testing.T) {
 	}
 	if ChainExists("-N DOCKER-USER\n-A DOCKER-USER -j GODOCKERHV-LIPX\n") {
 		t.Errorf("a chain that is not declared was found")
+	}
+}
+
+func TestBridgeStaysClosedForAGuestWithoutAnUplink(t *testing.T) {
+	want := ChainWanted(nil, true, "dhv-routed")
+	if !slices.Equal(want, []string{"-A GODOCKERHV-LIP -j DROP"}) {
+		t.Fatalf("chain = %v, want only the DROP", want)
+	}
+	jump := "-A DOCKER-USER -i dhv-routed -m comment --comment godockerhv-netd -j GODOCKERHV-LIP"
+	cmds, err := Plan(nil, true, "dhv-routed", Owned{IPTables: []string{jump}, Chain: want, ChainExists: true})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(cmds) != 0 {
+		t.Errorf("the jump to the chain is changed: %v", joined(cmds))
+	}
+	if got := ChainWanted(nil, false, "dhv-routed"); got != nil {
+		t.Errorf("chain without any guest = %v, want none", got)
+	}
+}
+
+func TestSysctlsLoosenAnUplinkUnderAStrictHost(t *testing.T) {
+	e := entry(t, "DEB", "192.168.1.11", "192.168.1.1", "eth0", "192.168.1.0/24")
+	cur := fakeSysctl(map[string]string{"all/rp_filter": "1", "eth0/rp_filter": "0"})
+	want := SysctlWanted([]Entry{e}, "dhv-routed", cur, nil)
+	if want["eth0/rp_filter"] != "2" {
+		t.Errorf("rp_filter = %q under all=1, want 2", want["eth0/rp_filter"])
+	}
+	if _, state := PlanSysctls(want, cur, nil); state["eth0/rp_filter"] != "0" {
+		t.Errorf("original not recorded: %v", state)
+	}
+}
+
+func TestChainLetsGuestsReachEachOther(t *testing.T) {
+	e := entry(t, "DEB", "192.168.1.11", "192.168.1.1", "eth0", "192.168.1.0/24")
+	want := []string{
+		"-A GODOCKERHV-LIP -s 192.168.1.11/32 -o dhv-routed -j RETURN",
+		"-A GODOCKERHV-LIP -s 192.168.1.11/32 -o eth0 -j RETURN",
+		"-A GODOCKERHV-LIP -j DROP",
+	}
+	if got := ChainWanted([]Entry{e}, false, "dhv-routed"); !slices.Equal(got, want) {
+		t.Errorf("ChainWanted = %v, want %v", got, want)
 	}
 }

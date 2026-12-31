@@ -3,6 +3,7 @@
 // time (breadcrumb-style) so the wizard's location fields can be filled in
 // graphically instead of typed by hand.
 import { showAlert } from "./notice.js";
+import { escapeHtml } from "../format.js";
 import { callAPIJSON } from "../api.js";
 
 const browseDialog = document.getElementById("browse-dialog");
@@ -23,7 +24,11 @@ function joinPath(base, name) {
   return base.endsWith("/") ? base + name : base + "/" + name;
 }
 
-async function browseLoad(path) {
+let browseLoads = 0;
+
+// orDefault: when path can't be opened, show the default folder instead.
+async function browseLoad(path, orDefault) {
+  const mine = ++browseLoads;
   let result;
   try {
     const params = new URLSearchParams();
@@ -32,10 +37,18 @@ async function browseLoad(path) {
     const qs = params.toString();
     result = await callAPIJSON(`/api/browse${qs ? "?" + qs : ""}`);
   } catch (err) {
+    if (mine !== browseLoads) return;
+    if (orDefault && path) {
+      await browseLoad("");
+      if (browseCurrentPath) browseListEl.insertAdjacentHTML("afterbegin", `<li class="hint">${escapeHtml(err.message)}</li>`);
+      return;
+    }
     showAlert(`Could not browse folder: ${err.message}`);
     return;
   }
+  if (mine !== browseLoads) return;
   browseCurrentPath = result.path;
+  browseSelectBtn.disabled = false;
   browsePathEl.textContent = result.path;
   browseListEl.innerHTML = "";
   if (result.parent) {
@@ -55,8 +68,12 @@ async function browseLoad(path) {
 export async function openBrowseDialog(targetInput, nodeName) {
   browseTargetInput = targetInput;
   browseNodeName = nodeName;
-  await browseLoad(targetInput.value || "");
+  browseCurrentPath = "";
+  browsePathEl.textContent = "Loading…";
+  browseListEl.innerHTML = "";
+  browseSelectBtn.disabled = true;
   browseDialog.showModal();
+  await browseLoad(targetInput.value.trim(), true);
 }
 
 browseCancelBtn.addEventListener("click", () => browseDialog.close());

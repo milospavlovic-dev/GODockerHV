@@ -31,7 +31,11 @@ const (
 	// grace is how late a slot may still run: a helper restarted a few
 	// minutes after it (an upgrade) still does it.
 	grace = 10 * time.Minute
-	owner = "schedule"
+	// nearSlot is when the VMs are listed on every tick again: who is
+	// included must be fresh in case the slot can't read it, and a container
+	// swap that was cut off is finished by listing (it must be 2 min old).
+	nearSlot = 5 * time.Minute
+	owner    = "schedule"
 )
 
 // Next returns the first slot of s strictly after t, in t's location.
@@ -53,6 +57,8 @@ type VM struct {
 	Order    int
 	Settings docker.BackupSettings
 	Config   []byte // vm.json
+	Unread   error  // why vm.json could not be read
+	NotYet   bool   // it may be readable in a moment: its folder is not there, or Docker didn't answer
 }
 
 // Plan returns the included VMs in the order they are backed up: by
@@ -113,10 +119,19 @@ func Run(ctx context.Context, cli *client.Client, configPath, hostRoot, stateDir
 		log.Printf("releasing old locks: %v", err)
 	}
 	r.recover(ctx)
+	r.resume(ctx)
 
+	var listed time.Time
 	for ctx.Err() == nil {
 		now := time.Now()
-		sched := r.schedule()
+		sched, err := r.schedule()
+		if err != nil {
+			// Updated stays: a slot that passes meanwhile is run late or
+			// reported as missed, not forgotten.
+			log.Printf("%v", err)
+			sleep(ctx, tick)
+			continue
+		}
 		if sched == nil {
 			r.st.Updated, r.st.Next = now, time.Time{}
 			r.save()
@@ -127,9 +142,20 @@ func Run(ctx context.Context, cli *client.Client, configPath, hostRoot, stateDir
 		if from.IsZero() || from.After(now) {
 			from = now
 		}
+		if sched.Since.After(from) && !sched.Since.After(now) {
+			from = sched.Since
+		}
 		due := Next(*sched, from)
 		if due.After(now) {
 			r.st.Updated, r.st.Next = now, due
+			if listNow(now, listed, due) {
+				listCtx, cancel := context.WithTimeout(ctx, tick)
+				if vms, err := r.list(listCtx); err == nil {
+					r.keepIncluded(vms)
+					listed = now
+				}
+				cancel()
+			}
 			r.save()
 			sleep(ctx, min(tick, max(time.Second, due.Sub(now))))
 			continue
@@ -137,6 +163,7 @@ func Run(ctx context.Context, cli *client.Client, configPath, hostRoot, stateDir
 		// Marked done before it runs, so a helper killed half-way doesn't
 		// start the whole slot over.
 		r.st.Updated, r.st.Next = due, due
+		r.st.Slot, r.st.Pending, r.st.Opening = due, nil, now.Sub(due) <= grace
 		r.save()
 		if now.Sub(due) > grace {
 			log.Printf("missed the backups of %s", due.Format("2006-01-02 15:04"))
@@ -149,6 +176,12 @@ func Run(ctx context.Context, cli *client.Client, configPath, hostRoot, stateDir
 	return nil
 }
 
+// listNow says whether an idle helper lists the VMs on this tick. listed is
+// the last time that worked.
+func listNow(now, listed, due time.Time) bool {
+	return now.Sub(listed) > grace || due.Sub(now) <= nearSlot
+}
+
 func sleep(ctx context.Context, d time.Duration) {
 	select {
 	case <-ctx.Done():
@@ -156,22 +189,34 @@ func sleep(ctx context.Context, d time.Duration) {
 	}
 }
 
-func (r *runner) config() vm.Config {
+func (r *runner) config() (vm.Config, error) {
 	var cfg vm.Config
-	if data, err := os.ReadFile(r.configPath); err != nil {
-		log.Printf("reading config: %v", err)
-	} else if err := json.Unmarshal(data, &cfg); err != nil {
-		log.Printf("reading config: %v", err)
+	data, err := os.ReadFile(r.configPath)
+	if err == nil {
+		err = json.Unmarshal(data, &cfg)
 	}
-	return cfg
+	if err != nil {
+		return vm.Config{}, fmt.Errorf("reading config: %w", err)
+	}
+	return cfg, nil
 }
 
-func (r *runner) schedule() *vm.BackupSchedule {
-	s := r.config().BackupSchedule
-	if s == nil || vm.ValidateBackupSchedule(*s) != nil {
-		return nil
+func (r *runner) schedule() (*vm.BackupSchedule, error) {
+	cfg, err := r.config()
+	if err != nil {
+		return nil, err
 	}
-	return s
+	if s := cfg.BackupSchedule; s != nil && vm.ValidateBackupSchedule(*s) == nil {
+		return s, nil
+	}
+	return nil, nil
+}
+
+// turnedOff says that config.json has no schedule now; one that can't be
+// read doesn't count.
+func (r *runner) turnedOff() bool {
+	cfg, err := r.config()
+	return err == nil && cfg.BackupSchedule == nil
 }
 
 func (r *runner) node(cfg vm.Config) vm.Node {
@@ -191,34 +236,113 @@ func (r *runner) list(ctx context.Context) ([]VM, error) {
 	for _, v := range vms {
 		entry := VM{Name: v.Name}
 		if f := v.MetaFile(); f != "" {
-			if data, err := os.ReadFile(filepath.Join(r.hostRoot, f)); err == nil {
-				meta := docker.ParseMeta(data)
-				entry.Order, entry.Settings, entry.Config = meta.AutostartOrder, meta.Backup, data
-			}
+			entry.read(filepath.Join(r.hostRoot, f))
+		} else {
+			entry.Unread, entry.NotYet = errors.New("Docker didn't say where its folder is"), true
 		}
 		out = append(out, entry)
 	}
 	return out, nil
 }
 
+func (v *VM) read(path string) {
+	data, err := docker.ReadMetaFile(path)
+	if err != nil {
+		v.Unread, v.NotYet = err, true
+		return
+	}
+	if data == nil {
+		v.Unread = fmt.Errorf("%s is missing", path)
+		return
+	}
+	meta := docker.ParseMeta(data)
+	v.Order, v.Settings, v.Config = meta.AutostartOrder, meta.Backup, data
+}
+
+// unread returns the VMs that had scheduled backups but whose settings
+// can't be read now.
+func (r *runner) unread(vms []VM) []VM {
+	var out []VM
+	for _, v := range vms {
+		if v.Unread != nil && r.included(v.Name) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (r *runner) included(name string) bool {
+	return slices.Contains(r.allIncluded(), name)
+}
+
+func (r *runner) allIncluded() []string {
+	if r.st.Included != nil {
+		return r.st.Included
+	}
+	var out []string
+	for name := range r.st.VMs {
+		out = append(out, name)
+	}
+	return out
+}
+
+// keepIncluded remembers who has scheduled backups, for when that can't be
+// read.
+func (r *runner) keepIncluded(vms []VM) {
+	names := []string{}
+	for _, v := range append(Plan(vms), r.unread(vms)...) {
+		names = append(names, v.Name)
+	}
+	r.st.Included = names
+}
+
+// markMissed doesn't wait for a disk or for Docker: a VM that can't be read
+// now but had scheduled backups counts as one that missed this one.
 func (r *runner) markMissed(ctx context.Context, slot time.Time) {
+	var names []string
 	vms, err := r.list(ctx)
 	if err != nil {
 		log.Printf("listing VMs: %v", err)
-		return
+		names = r.allIncluded()
+	} else {
+		r.keepIncluded(vms)
+		names = r.st.Included
 	}
-	for _, v := range Plan(vms) {
-		r.record(v.Name, docker.BackupRun{Time: slot, Result: "missed", Message: "the host or its backup helper was down at that time"})
+	for _, name := range names {
+		r.record(name, docker.BackupRun{Time: slot, Result: "missed", Message: "the host or its backup helper was down at that time"})
 	}
 	r.save()
 }
 
 func (r *runner) runSlot(ctx context.Context, slot time.Time) {
+	stop := r.heartbeat()
+	defer stop()
 	vms, err := r.list(ctx)
-	if err != nil {
-		log.Printf("listing VMs: %v", err)
+	// Docker, or the disk with the VMs, may be back in a moment.
+	notYet := func(v VM) bool { return v.NotYet }
+	for (err != nil || slices.ContainsFunc(r.unread(vms), notYet)) && time.Since(slot) < grace && ctx.Err() == nil {
+		if err != nil {
+			log.Printf("listing VMs: %v", err)
+		}
+		sleep(ctx, tick)
+		vms, err = r.list(ctx)
+	}
+	if ctx.Err() != nil {
 		return
 	}
+	r.st.Opening = false
+	if err != nil {
+		for _, name := range r.allIncluded() {
+			r.record(name, docker.BackupRun{Time: slot, Result: "failed", Message: "listing the VMs failed: " + err.Error()})
+		}
+		r.save()
+		return
+	}
+	for _, v := range r.unread(vms) {
+		log.Printf("%s: %v", v.Name, v.Unread)
+		r.record(v.Name, docker.BackupRun{Time: slot, Result: "failed", Message: "its settings can't be read: " + v.Unread.Error()})
+	}
+	r.keepIncluded(vms)
 	present := map[string]bool{}
 	for _, v := range vms {
 		present[v.Name] = true
@@ -228,33 +352,140 @@ func (r *runner) runSlot(ctx context.Context, slot time.Time) {
 			delete(r.st.VMs, name)
 		}
 	}
+	r.st.Slot, r.st.Pending = slot, nil
 	for _, v := range Plan(vms) {
-		if ctx.Err() != nil {
-			return
+		r.st.Pending = append(r.st.Pending, v.Name)
+	}
+	r.save()
+	r.runPending(ctx)
+}
+
+// runPending backs up the VMs of the slot that are still to do. They stay
+// in the status until they are done, for resume.
+func (r *runner) runPending(ctx context.Context) {
+	stop := r.heartbeat()
+	defer stop()
+	for len(r.st.Pending) > 0 && ctx.Err() == nil {
+		if r.turnedOff() {
+			log.Printf("the schedule was turned off, the rest is left out")
+			r.st.Pending = nil
+			break
 		}
-		run := r.backupOne(ctx, v)
-		log.Printf("%s: %s %s", v.Name, run.Result, run.Message)
-		r.record(v.Name, run)
+		name := r.st.Pending[0]
+		run := r.backupOne(ctx, name)
+		if ctx.Err() != nil {
+			return // recover and resume of the next helper go on from here
+		}
+		log.Printf("%s: %s %s", name, run.Result, run.Message)
+		if run.Result != "" {
+			r.record(name, run)
+		}
+		r.st.Pending = r.st.Pending[1:]
 		r.save()
 	}
+	r.save()
+}
+
+// heartbeat keeps the time of a small file current while a slot runs, so
+// that the next helper knows how long there was none: one that is replaced
+// is killed and can't say.
+func (r *runner) heartbeat() (stop func()) {
+	path := r.statusPath + ".alive"
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for {
+			if err := os.WriteFile(path, nil, 0o644); err != nil {
+				log.Printf("writing %s: %v", path, err)
+			}
+			// An empty write leaves the time of an empty file alone.
+			now := time.Now()
+			os.Chtimes(path, now, now)
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// resume goes on with a slot whose helper was replaced or restarted in the
+// middle, unless that took longer than a slot may be late.
+func (r *runner) resume(ctx context.Context) {
+	if (len(r.st.Pending) == 0 && !r.st.Opening) || ctx.Err() != nil {
+		return
+	}
+	info, err := os.Stat(r.statusPath + ".alive")
+	recent := err == nil && time.Since(info.ModTime()) < grace
+	if r.st.Opening {
+		// Turned off, or set again, while the slot waited: not wanted now.
+		if sched, err := r.schedule(); err == nil && (sched == nil || r.st.Slot.Before(sched.Since)) {
+			r.st.Opening = false
+			r.save()
+			return
+		}
+		if recent {
+			log.Printf("starting the backups of %s again", r.st.Slot.Format("2006-01-02 15:04"))
+			r.runSlot(ctx, r.st.Slot)
+			return
+		}
+		r.st.Opening = false
+		r.markMissed(ctx, r.st.Slot)
+		return
+	}
+	if recent {
+		log.Printf("going on with the backups of %s: %v", r.st.Slot.Format("2006-01-02 15:04"), r.st.Pending)
+		r.runPending(ctx)
+		return
+	}
+	for _, name := range r.st.Pending {
+		r.record(name, docker.BackupRun{Time: r.st.Slot, Result: "missed", Message: "the host or its backup helper went down before its turn"})
+	}
+	r.st.Pending = nil
+	r.save()
 }
 
 // backupOne never shuts a VM down before the folder is known to take the
 // backup, and always starts one it shut down, also after a failure.
-func (r *runner) backupOne(ctx context.Context, v VM) docker.BackupRun {
+//
+// Everything is read once the VM is held: its turn can come hours after the
+// slot began, and until then anyone may start or change it. An empty Result
+// means that it is no longer included.
+func (r *runner) backupOne(ctx context.Context, name string) docker.BackupRun {
 	run := docker.BackupRun{Time: time.Now()}
 	fail := func(result string, err error) docker.BackupRun {
 		run.Result, run.Message = result, err.Error()
 		return run
 	}
-	cfg := r.config()
+	cfg, err := r.config()
+	if err != nil {
+		return fail("failed", err)
+	}
 	node := r.node(cfg)
 	if node.BackupDir == "" {
 		return fail("failed", vm.ErrNoBackupFolder)
 	}
-	cur, err := docker.GetVM(ctx, r.cli, v.Name)
+	unlock, err := docker.LockVM(ctx, r.cli, name, "backup", owner)
+	if err != nil {
+		return fail("skipped", err)
+	}
+	defer unlock()
+	cur, err := docker.GetVM(ctx, r.cli, name)
 	if err != nil {
 		return fail("failed", err)
+	}
+	v := VM{Name: name}
+	if f := cur.MetaFile(); f != "" {
+		v.read(filepath.Join(r.hostRoot, f))
+	}
+	if v.Unread != nil {
+		return fail("failed", fmt.Errorf("its settings can't be read: %w", v.Unread))
+	}
+	if !v.Settings.Enabled {
+		return run
 	}
 	wasRunning := cur.Status == "running"
 	switch {
@@ -263,15 +494,11 @@ func (r *runner) backupOne(ctx context.Context, v VM) docker.BackupRun {
 	case !wasRunning && !stopped[cur.Status]:
 		return fail("skipped", fmt.Errorf("the VM was %s", cur.Status))
 	}
-	if err := docker.LockVM(ctx, r.cli, v.Name, "backup", owner); err != nil {
-		return fail("skipped", err)
-	}
-	defer docker.UnlockVM(context.Background(), r.cli, v.Name)
 	if _, err := vm.CheckBackupFolder(ctx, r.cli, node); err != nil {
 		return fail("failed", err)
 	}
 
-	r.st.Current = &docker.BackupCurrent{VM: v.Name, WasRunning: wasRunning, Started: run.Time}
+	r.st.Current = &docker.BackupCurrent{VM: name, WasRunning: wasRunning, Started: run.Time}
 	r.save()
 	// A helper stopped while Docker shuts the VM down leaves Current behind:
 	// Docker finishes that shutdown without us, and the next start of the
@@ -283,16 +510,19 @@ func (r *runner) backupOne(ctx context.Context, v VM) docker.BackupRun {
 			r.save()
 		}
 	}()
+	var note vm.BackupNote
 	if wasRunning {
-		if err := docker.StopVM(ctx, r.cli, v.Name); err != nil {
-			return fail("failed", fmt.Errorf("stopping the VM: %w", err))
+		if err = docker.StopVM(ctx, r.cli, name); err != nil {
+			err = fmt.Errorf("stopping the VM: %w", err)
 		}
 	}
-	note, err := vm.BackupVMWithConfig(ctx, r.cli, node, v.Name, v.Config, false, r.appVersion)
+	if err == nil {
+		note, err = vm.BackupVMWithConfig(ctx, r.cli, node, name, v.Config, false, r.appVersion)
+	}
 	if wasRunning {
 		// Not ctx: the VM comes back even when the helper is being stopped.
-		if startErr := docker.StartVM(context.Background(), r.cli, v.Name); startErr != nil {
-			err = errors.Join(err, fmt.Errorf("starting the VM again: %w", startErr))
+		if startErr := r.bringBack(context.Background(), name); startErr != nil {
+			err = errors.Join(err, startErr)
 		} else {
 			settled = true
 		}
@@ -311,6 +541,30 @@ func (r *runner) backupOne(ctx context.Context, v VM) docker.BackupRun {
 
 var stopped = map[string]bool{"created": true, "exited": true, "dead": true}
 
+// bringBack starts a VM that was shut down for its backup. Docker may still
+// be shutting it down, for a request that failed or that nobody waits for.
+func (r *runner) bringBack(ctx context.Context, name string) error {
+	deadline := time.Now().Add(time.Duration(docker.StopTimeoutSeconds+30) * time.Second)
+	v, err := docker.GetVM(ctx, r.cli, name)
+	for (err != nil || v.Status == "running") && time.Now().Before(deadline) && ctx.Err() == nil {
+		sleep(ctx, 5*time.Second)
+		v, err = docker.GetVM(ctx, r.cli, name)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil && !stopped[v.Status] {
+		return nil
+	}
+	for range 3 {
+		if err = docker.StartVM(ctx, r.cli, name); err == nil {
+			return nil
+		}
+		sleep(ctx, 10*time.Second)
+	}
+	return fmt.Errorf("starting the VM again: %w", err)
+}
+
 // recover finishes what a helper killed half-way left: the VM it had shut
 // down is started again.
 func (r *runner) recover(ctx context.Context) {
@@ -318,24 +572,20 @@ func (r *runner) recover(ctx context.Context) {
 	if cur == nil {
 		return
 	}
-	r.st.Current = nil
 	msg := "the backup helper stopped in the middle of this backup"
 	if cur.WasRunning {
-		// Docker may still be shutting it down for the request that the old
-		// helper no longer waits for.
-		deadline := time.Now().Add(time.Duration(docker.StopTimeoutSeconds+30) * time.Second)
-		v, err := docker.GetVM(ctx, r.cli, cur.VM)
-		for err == nil && v.Status == "running" && time.Now().Before(deadline) && ctx.Err() == nil {
-			sleep(ctx, 5*time.Second)
-			v, err = docker.GetVM(ctx, r.cli, cur.VM)
+		if err := r.bringBack(ctx, cur.VM); err != nil {
+			msg += "; " + err.Error()
+		} else {
+			msg += "; the VM runs again"
 		}
-		if err == nil && stopped[v.Status] {
-			if err := docker.StartVM(ctx, r.cli, cur.VM); err != nil {
-				msg += fmt.Sprintf("; starting the VM again failed: %v", err)
-			} else {
-				msg += "; the VM was started again"
-			}
-		}
+	}
+	if ctx.Err() != nil {
+		return // Current stays for the next helper
+	}
+	r.st.Current = nil
+	if len(r.st.Pending) > 0 && r.st.Pending[0] == cur.VM {
+		r.st.Pending = r.st.Pending[1:]
 	}
 	log.Printf("%s: %s", cur.VM, msg)
 	r.record(cur.VM, docker.BackupRun{Time: cur.Started, Result: "failed", Message: msg})

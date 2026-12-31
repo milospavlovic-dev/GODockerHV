@@ -62,7 +62,7 @@ type desired struct {
 	iptables []string
 }
 
-func wanted(entries []Entry, bridge string) (desired, error) {
+func wanted(entries []Entry, guests bool, bridge string) (desired, error) {
 	var d desired
 	type uplinkKey struct{ iface, subnet, gw string }
 	var keys []uplinkKey
@@ -98,7 +98,7 @@ func wanted(entries []Entry, bridge string) (desired, error) {
 			fmt.Sprintf("-A %s -d %s/32 -i %s -o %s -m comment --comment %s -j ACCEPT", iptChain, ip, e.Uplink.Iface, bridge, iptComment),
 		)
 	}
-	if len(entries) > 0 {
+	if len(entries) > 0 || guests {
 		d.iptables = append(d.iptables, fmt.Sprintf("-A %s -i %s -m comment --comment %s -j %s", iptChain, bridge, iptComment, lipChain))
 	}
 	return d, nil
@@ -122,8 +122,9 @@ func iptArgs(verb, line string) []string {
 
 // Plan returns the commands that turn owned into what entries need:
 // removals first (rules before the routes they point at), then additions.
-func Plan(entries []Entry, bridge string, owned Owned) ([][]string, error) {
-	d, err := wanted(entries, bridge)
+// guests is as for ChainWanted.
+func Plan(entries []Entry, guests bool, bridge string, owned Owned) ([][]string, error) {
+	d, err := wanted(entries, guests, bridge)
 	if err != nil {
 		return nil, err
 	}
@@ -250,12 +251,14 @@ func SysctlWanted(entries []Entry, bridge string, current func(key string) (stri
 		return w
 	}
 	w[bridge+"/proxy_arp"] = "1"
+	// The kernel uses the higher of conf/all and the interface's value.
+	all, _ := current("all/rp_filter")
 	for _, e := range entries {
 		w[e.Uplink.Iface+"/proxy_arp"] = "1"
 		key := e.Uplink.Iface + "/rp_filter"
 		if _, ours := state[key]; ours {
 			w[key] = "2"
-		} else if v, ok := current(key); ok && v == "1" {
+		} else if v, ok := current(key); ok && (v == "1" || v == "0" && all == "1") {
 			w[key] = "2"
 		}
 	}

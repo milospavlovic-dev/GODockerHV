@@ -1,7 +1,7 @@
 // A VM's stacks: which stack networks of its host it is on, and which
 // guest ports the stacks reach besides 22 and 3389.
 import { callAPIJSON } from "../api.js";
-import { escapeHtml } from "../format.js";
+import { escapeHtml, vmURL } from "../format.js";
 import { showAlert } from "./notice.js";
 import { isLocalIPNetwork } from "./local-ip.js";
 
@@ -26,7 +26,7 @@ function parsePorts(text) {
 
 // stacks: the host's compose stacks as /api/containers lists them.
 export async function openVMStacks(vm, stacks, onSaved) {
-  current = { vm, onSaved };
+  const mine = (current = { vm, onSaved });
   vmNameEl.textContent = vm.name;
   errorEl.textContent = "";
   portsEl.value = (vm.stack_ports || []).join(", ");
@@ -34,7 +34,7 @@ export async function openVMStacks(vm, stacks, onSaved) {
   const blocked = isLocalIPNetwork(vm.network);
   blockedEl.hidden = !blocked;
   blockedEl.textContent = blocked ? "A VM on Local IP leaves only through its own gateway, so it cannot join a stack. Move it to another network first." : "";
-  saveBtn.disabled = blocked;
+  saveBtn.disabled = true; // until every stack is listed: Save sends the whole list
 
   const names = [...new Set([...stacks.filter((s) => s.compose && !s.helper).map((s) => s.name), ...linked.keys()])].sort();
   listEl.innerHTML = names.length ? "" : `<li class="hint">No compose stacks on this host.</li>`;
@@ -56,6 +56,7 @@ export async function openVMStacks(vm, stacks, onSaved) {
     } catch (err) {
       note.textContent = err.message;
     }
+    if (current !== mine) return; // opened for another VM meanwhile
     const saved = linked.get(name);
     if (saved && !nets.includes(saved)) nets.unshift(saved);
     for (const n of nets) sel.add(new Option(n, n));
@@ -69,6 +70,7 @@ export async function openVMStacks(vm, stacks, onSaved) {
       note.textContent = "Down: the VM joins again when it is deployed.";
     }
   }
+  saveBtn.disabled = blocked;
 }
 
 saveBtn.addEventListener("click", async () => {
@@ -85,21 +87,23 @@ saveBtn.addEventListener("click", async () => {
     .map((li) => ({ stack: li.dataset.stack, network: li.querySelector("select").value }))
     .filter((l) => l.network);
   saveBtn.disabled = true;
+  const mine = current;
   let resp;
   try {
-    resp = await callAPIJSON(`/api/vms/${encodeURIComponent(current.vm.name)}/stacks`, {
+    resp = await callAPIJSON(vmURL(mine.vm, "/stacks"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ links, ports }),
     });
   } catch (err) {
-    errorEl.textContent = err.message;
+    if (current === mine) errorEl.textContent = err.message;
+    else showAlert(`Stacks of ${mine.vm.name}: ${err.message}`);
     return;
   } finally {
-    saveBtn.disabled = false;
+    if (current === mine) saveBtn.disabled = false;
   }
-  dialog.close();
-  current.onSaved?.();
+  if (current === mine) dialog.close();
+  mine.onSaved?.();
   const notes = [...(resp.notes || [])];
   if (resp.missing?.length) notes.unshift(`Not joined now (the stack is down): ${resp.missing.join(", ")}. The VM joins when the stack is deployed.`);
   if (notes.length) showAlert(notes.join("\n\n"));

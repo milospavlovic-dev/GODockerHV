@@ -30,7 +30,11 @@ func RunSSHCommand(ctx context.Context, sshHost, password, cmd string) (string, 
 }
 
 func runSSHCommandKey(ctx context.Context, sshHost, cmd string) (string, error) {
-	out, err := exec.CommandContext(ctx, "ssh", sshHost, "--", cmd).Output()
+	sp, err := cliassh.ParseURL("ssh://" + sshHost) // it may name a port
+	if err != nil {
+		return "", fmt.Errorf("parsing ssh_host: %w", err)
+	}
+	out, err := exec.CommandContext(ctx, "ssh", sp.Args(cmd)...).Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return "", fmt.Errorf("ssh %s: %s", sshHost, bytes.TrimSpace(ee.Stderr))

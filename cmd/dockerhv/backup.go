@@ -30,7 +30,7 @@ func runBackupHelper(args []string) {
 	if err != nil {
 		log.Fatalf("creating Docker client: %v", err)
 	}
-	log.Printf("DockerHV backup %s starting, config %s", appVersion(), *configPath)
+	log.Printf("GODockerHV backup %s starting, config %s", appVersion(), *configPath)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	if err := backupsched.Run(ctx, cli, *configPath, docker.BackupHostRoot, "/state", appVersion()); err != nil {

@@ -11,9 +11,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"syscall"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"dockerhv/internal/atomicfile"
 )
 
 type Role string
@@ -93,57 +94,20 @@ func (u *Users) save() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(u.path, data, 0o600)
-}
-
-// writeFileAtomic replaces path with data so that a crash or power loss
-// leaves the old file or the new one, never a cut-off one: users.json or a
-// TLS file that doesn't parse keeps service mode from starting at all.
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return fmt.Errorf("writing %s: %w", tmp, err)
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("writing %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("replacing %s: %w", path, err)
-	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		d.Sync()
-		d.Close()
-	}
-	return nil
+	return atomicfile.Write(u.path, data, 0o600)
 }
 
 // Update loads users.json fresh under an exclusive lock on users.json.lock
 // and runs fn on it, so a change from the server and one from the CLI at
 // the same moment can't overwrite each other.
 func Update(path string, fn func(*Users) error) error {
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening lock for %s: %w", path, err)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking %s: %w", path, err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	u, err := LoadUsers(path)
-	if err != nil {
-		return err
-	}
-	return fn(u)
+	return atomicfile.Locked(path, func() error {
+		u, err := LoadUsers(path)
+		if err != nil {
+			return err
+		}
+		return fn(u)
+	})
 }
 
 func (u *Users) List() []User {

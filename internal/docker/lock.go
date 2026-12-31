@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,14 +57,17 @@ func (l VMLock) Error(name string) error {
 
 // LockVM takes a VM for a backup or restore; it fails when someone else
 // holds it and is still at it. owner "schedule" is the host's backup
-// helper container, anything else a process of this machine.
-func LockVM(ctx context.Context, cli *client.Client, name, kind, owner string) error {
+// helper container, anything else a process of this machine. unlock releases
+// this lock and no other, though one may have the same name by then; while
+// the host can't be reached it keeps trying in the background, since a lock
+// held by a live process never ends by itself.
+func LockVM(ctx context.Context, cli *client.Client, name, kind, owner string) (unlock func(), err error) {
 	holder := procHolder()
 	if owner == "schedule" {
 		holder = "container:" + BackupHelperName
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		_, err := cli.ContainerCreate(ctx,
+		resp, err := cli.ContainerCreate(ctx,
 			&container.Config{
 				Image: ManagedImage,
 				Cmd:   []string{"true"},
@@ -76,27 +80,48 @@ func LockVM(ctx context.Context, cli *client.Client, name, kind, owner string) e
 			},
 			&container.HostConfig{NetworkMode: "none"}, nil, nil, lockPrefix+name)
 		if err == nil {
-			return nil
+			return func() { releaseLock(cli, name, resp.ID) }, nil
 		}
 		if !errdefs.IsConflict(err) {
-			return fmt.Errorf("locking %s: %w", name, err)
+			return nil, fmt.Errorf("locking %s: %w", name, err)
 		}
 		held, ok, lerr := VMLocked(ctx, cli, name)
 		if lerr != nil {
-			return lerr
+			return nil, lerr
 		}
 		if ok {
-			return held.Error(name)
+			return nil, held.Error(name)
 		}
 	}
-	return fmt.Errorf("locking %s: the lock keeps coming back", name)
+	return nil, fmt.Errorf("locking %s: the lock keeps coming back", name)
 }
 
-// UnlockVM releases a VM taken with LockVM.
-func UnlockVM(ctx context.Context, cli *client.Client, name string) error {
-	err := cli.ContainerRemove(ctx, lockPrefix+name, container.RemoveOptions{Force: true})
-	if err != nil && !client.IsErrNotFound(err) {
-		return fmt.Errorf("unlocking %s: %w", name, err)
+const (
+	unlockTimeout = 15 * time.Second
+	unlockRetry   = 10 * time.Second
+	unlockTries   = 360 // an hour
+)
+
+func releaseLock(cli *client.Client, name, id string) {
+	if err := removeLock(cli, id); err != nil {
+		log.Printf("unlocking %s: %v, trying again", name, err)
+		go func() {
+			for range unlockTries {
+				time.Sleep(unlockRetry)
+				if err = removeLock(cli, id); err == nil {
+					return
+				}
+			}
+			log.Printf("unlocking %s: giving up: %v", name, err)
+		}()
+	}
+}
+
+func removeLock(cli *client.Client, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
+	defer cancel()
+	if err := cli.ContainerRemove(ctx, id, container.RemoveOptions{Force: true}); err != nil && !client.IsErrNotFound(err) {
+		return err
 	}
 	return nil
 }
@@ -214,8 +239,8 @@ func UnlockOwned(ctx context.Context, cli *client.Client, owner string) error {
 		return err
 	}
 	for _, c := range list {
-		if vm, ok := strings.CutPrefix(containerName(c), lockPrefix); ok && c.Labels[lockOwnerLabel] == owner {
-			UnlockVM(ctx, cli, vm)
+		if strings.HasPrefix(containerName(c), lockPrefix) && c.Labels[lockOwnerLabel] == owner {
+			removeLock(cli, c.ID)
 		}
 	}
 	return nil

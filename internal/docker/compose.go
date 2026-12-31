@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -176,7 +178,8 @@ func ContentHash(content string) string {
 // user (Docker would create a missing one as root, and then the user
 // could not put files there); otherwise the file on disk must still hash to
 // oldHash (ErrChangedOnDisk if not). The file is replaced by a rename, so
-// docker compose never reads half of it.
+// docker compose never reads half of it, and keeps its mode; a new one is
+// for its owner only, since compose files often hold passwords.
 func (h Host) WriteStackFile(ctx context.Context, stacksDir, name, content, oldHash string, create bool) error {
 	if len(content) > MaxComposeFile {
 		return fmt.Errorf("the compose file is larger than %d KiB", MaxComposeFile>>10)
@@ -193,7 +196,14 @@ else
   [ -f "$f" ] || { echo "no compose file in $d" >&2; exit 1; }
   [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$4" ] || { echo CHANGED; exit 3; }
 fi
-printf '%s' "$5" | base64 -d > "$f.godockerhv-new" && mv "$f.godockerhv-new" "$f"`,
+[ -L "$f" ] && f=$(readlink -f "$f") # the link stays, its file is replaced
+n="$f.godockerhv-new"; rm -f "$n"
+if [ -f "$f" ]; then
+  m=$(stat -c %a "$f") && { e=$(umask 077; cp -p "$f" "$n" 2>&1) || [ -f "$n" ] || { echo "$e" >&2; false; }; } && # no chown on some shares
+  chmod u+w "$n"
+else
+  m=600; (umask 077; : > "$n")
+fi && printf '%s' "$5" | base64 -d > "$n" && chmod "$m" "$n" && mv -f "$n" "$f" || { rm -f "$n"; exit 1; }`,
 		stacksDir, name, mode, oldHash, enc)
 	if err != nil {
 		if strings.Contains(out, "CHANGED") {
@@ -209,6 +219,33 @@ printf '%s' "$5" | base64 -d > "$f.godockerhv-new" && mv "$f.godockerhv-new" "$f
 func (h Host) Compose(ctx context.Context, stacksDir, name string, args ...string) (string, error) {
 	return h.run(ctx, `d="$1/$2"; shift 2; cd "$d" && docker compose -p "$(basename "$d")" "$@"`,
 		append([]string{stacksDir, name}, args...)...)
+}
+
+// CheckProject refuses a stack whose compose project already runs from
+// another folder: compose knows a project only by its name, so an action on
+// this stack would stop, replace or remove that one's containers. A folder
+// that is gone doesn't count, so a Stacks folder can be moved.
+func (h Host) CheckProject(ctx context.Context, cli *client.Client, stacksDir, name string) error {
+	cs, err := projectContainers(ctx, cli, name)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, c := range cs {
+		dir := c.Labels[labelComposeDir]
+		if dir == "" || seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		out, err := h.run(ctx, `if [ -d "$3" ] && ! [ "$3" -ef "$1/$2" ]; then echo other; else echo own; fi`, stacksDir, name, dir)
+		if err != nil {
+			return fmt.Errorf("checking which folder %s runs from: %w", name, err)
+		}
+		if strings.TrimSpace(out) == "other" {
+			return fmt.Errorf("another compose project named %s runs from %s: rename one of them", name, dir)
+		}
+	}
+	return nil
 }
 
 // DeleteStackFolder removes a stack's folder with everything in it. The
@@ -249,28 +286,94 @@ func rollbackFilter(stack string) filters.Args {
 	return filters.NewArgs(filters.Arg("reference", rollbackRepo+"/"+refComponent(stack)+"/*"))
 }
 
-// KeepForRollback tags the image every service of a stack runs now, before
-// an Update pulls newer ones. It returns "service: image" lines for the log.
-func KeepForRollback(ctx context.Context, cli *client.Client, stack string) ([]string, error) {
+// ComposeImages is the image each service has in the stack's compose file,
+// "" for one that is only built.
+func (h Host) ComposeImages(ctx context.Context, stacksDir, name string) (map[string]string, error) {
+	out, err := h.Compose(ctx, stacksDir, name, "config", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	return parseComposeImages(out)
+}
+
+// parseComposeImages reads `compose config`, which may have warnings around
+// it.
+func parseComposeImages(out string) (map[string]string, error) {
+	if i := strings.Index("\n"+out, "\n{"); i >= 0 {
+		out = out[i:]
+	}
+	var cfg struct {
+		Services map[string]struct {
+			Image string `json:"image"`
+		} `json:"services"`
+	}
+	if err := json.NewDecoder(strings.NewReader(out)).Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("reading the compose configuration: %w", err)
+	}
+	images := map[string]string{}
+	for service, c := range cfg.Services {
+		images[service] = c.Image
+	}
+	return images, nil
+}
+
+// KeepForRollback tags the images a stack runs, between the pull and the up
+// of an Update: only then is it known whether the up will replace any, and
+// still nothing is lost if it is cut off. All of them, so that Rollback goes
+// back to one state; none when the Update brings nothing, so that the ones
+// kept earlier stay. want is what ComposeImages returned. It returns
+// "service: image" lines for the log.
+func KeepForRollback(ctx context.Context, cli *client.Client, stack string, want map[string]string) ([]string, error) {
 	cs, err := projectContainers(ctx, cli, stack)
 	if err != nil {
 		return nil, err
 	}
-	var kept []string
+	running := map[string]string{}
+	replaces := false
 	for _, c := range cs {
+		// The up leaves `compose run` containers and services no longer in
+		// the file as they are.
 		service := c.Labels[labelComposeService]
-		if service == "" {
+		ref, defined := want[service]
+		if !defined || strings.EqualFold(c.Labels[labelComposeOneoff], "true") {
 			continue
 		}
-		if err := cli.ImageTag(ctx, c.ImageID, rollbackRef(stack, service)); err != nil {
-			return nil, fmt.Errorf("keeping the image of %s for a rollback: %w", service, err)
+		running[service] = c.ImageID
+		if ref == "" { // built, not pulled
+			info, err := cli.ContainerInspect(ctx, c.ID)
+			if err != nil {
+				return nil, fmt.Errorf("inspecting %s: %w", service, err)
+			}
+			ref = info.Config.Image
 		}
-		kept = append(kept, fmt.Sprintf("%s: %s %s", service, c.Image, shortID(c.ImageID)))
+		img, _, err := cli.ImageInspectWithRaw(ctx, ref)
+		if err != nil && !client.IsErrNotFound(err) {
+			return nil, fmt.Errorf("looking up the image of %s: %w", service, err)
+		}
+		replaces = replaces || err != nil || img.ID != c.ImageID
 	}
+	if !replaces {
+		return []string{"nothing: no service gets a new image"}, nil
+	}
+	var kept []string
+	for service, id := range running {
+		err := cli.ImageTag(ctx, id, rollbackRef(stack, service))
+		if client.IsErrNotFound(err) {
+			// An older one would take this service further back than the rest.
+			cli.ImageRemove(ctx, rollbackRef(stack, service), image.RemoveOptions{})
+			kept = append(kept, service+": its image is no longer on this host")
+			continue
+		}
+		if err != nil {
+			return kept, fmt.Errorf("keeping the image of %s for a rollback: %w", service, err)
+		}
+		kept = append(kept, fmt.Sprintf("%s: %s", service, shortID(id)))
+	}
+	sort.Strings(kept)
 	return kept, nil
 }
 
-// RestoreRollback puts the images kept by KeepForRollback back under the
+// RestoreRollback puts the images kept by an Update back under the
 // names the services use, so the next `compose up` runs them again.
 func RestoreRollback(ctx context.Context, cli *client.Client, stack string) ([]string, error) {
 	cs, err := projectContainers(ctx, cli, stack)

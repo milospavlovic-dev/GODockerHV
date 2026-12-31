@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"path"
 	"slices"
 	"time"
@@ -119,6 +118,10 @@ func (s *Server) handleDeleteFoundBackup(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	if s.beingRestored(base) {
+		http.Error(w, base+" is being restored now", http.StatusConflict)
+		return
+	}
 	node, err := s.resolveNode(q.Get("node"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -139,6 +142,19 @@ func (s *Server) handleDeleteFoundBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// beingRestored says whether a restore reads the backup now, on any host:
+// they may share the folder. Its name has the VM and the time in it.
+func (s *Server) beingRestored(backup string) bool {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+	for _, j := range s.jobs {
+		if j.Running && j.backup == backup {
+			return true
+		}
+	}
+	return false
 }
 
 // handleRestoreAs restores a backup from a folder on this host (its backup
@@ -209,19 +225,20 @@ func (s *Server) handleRestoreAs(w http.ResponseWriter, r *http.Request) {
 		}
 		originals = append(originals, e)
 	}
-	if err := s.vmBusy(r.Context(), cli, body.As); err != nil {
+	if err := s.vmBusy(r.Context(), node, cli, body.As); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	if err := s.startJob(r.Context(), cli, body.As, "restore", "Restoring"); err != nil {
+	if err := s.startJob(r.Context(), node, cli, body.As, "restore", "Restoring"); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	s.setJobBackup(node, body.As, body.Backup)
 	detail := fmt.Sprintf("backup %s of %s from %s", body.Backup, src.VM, path.Join(body.Dir, body.Path))
 	if body.As != src.VM {
 		detail += " as " + body.As
 	}
-	s.runJob(body.As, cli, jobAuditEntry(r, "Restore to host", body.As, detail), func(ctx context.Context) error {
+	s.runJob(node, body.As, jobAuditEntry(r, "Restore to host", body.As, detail), func(ctx context.Context) error {
 		var notes []string
 		var netdExe string
 		req, err := vm.RestoreAs(ctx, cli, node, body.Dir, body.Path, body.Backup, body.As, func(req *vm.CreateRequest) error {
@@ -232,7 +249,7 @@ func (s *Server) handleRestoreAs(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		s.setJobStep(body.As, "Creating the VM")
+		s.setJobStep(node, body.As, "Creating the VM")
 		networks, err := s.nodeNetworks(ctx, node)
 		if err != nil {
 			return err
@@ -241,12 +258,12 @@ func (s *Server) handleRestoreAs(w http.ResponseWriter, r *http.Request) {
 			return fmt.Errorf("the files of %s are restored, but creating its container failed (Recover can retry): %w", body.As, err)
 		}
 		if req.Network == vm.LocalIPNetworkName {
-			if err := s.ensureNetd(ctx, node, cli, netdExe); err != nil {
+			if err := s.ensureNetdOn(ctx, cli, node, netdExe); err != nil {
 				notes = append(notes, "the Local IP helper on "+node.Name+" did not start: "+err.Error())
 			}
 		}
 		if body.StopOriginal {
-			s.setJobStep(body.As, "Shutting down the original")
+			s.setJobStep(node, body.As, "Shutting down the original")
 			for _, o := range originals {
 				if err := s.retireOriginal(ctx, o); err != nil {
 					notes = append(notes, err.Error())
@@ -255,7 +272,7 @@ func (s *Server) handleRestoreAs(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		s.setJobNotes(body.As, notes)
+		s.setJobNotes(node, body.As, notes)
 		return nil
 	})
 	w.WriteHeader(http.StatusAccepted)
@@ -338,19 +355,6 @@ func (s *Server) networkOnNode(ctx context.Context, node vm.Node, req *vm.Create
 	return exe, ""
 }
 
-// ensureNetd starts the Local IP helper on node; remoteExe is the binary
-// of the GODockerHV installed on a remote node.
-func (s *Server) ensureNetd(ctx context.Context, node vm.Node, cli *client.Client, remoteExe string) error {
-	if !node.IsLocal() {
-		return docker.EnsureRemoteNetd(ctx, cli, node.SSHHost, node.Password, remoteExe)
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	return docker.EnsureNetd(ctx, cli, exe, s.version)
-}
-
 // retireOriginal shuts the original down and turns its autostart off. It
 // is never deleted.
 func (s *Server) retireOriginal(ctx context.Context, o restoreOriginal) error {
@@ -363,7 +367,10 @@ func (s *Server) retireOriginal(ctx context.Context, o restoreOriginal) error {
 		return fmt.Errorf("%s on %s was not shut down: %w", o.Name, o.Node, err)
 	}
 	var errs []error
-	if o.Status == "running" {
+	// Read again: the restore took a while.
+	if now, err := docker.GetVM(ctx, cli, o.Name); err != nil {
+		errs = append(errs, fmt.Errorf("checking whether it runs: %w", err))
+	} else if !stoppedStates[now.Status] {
 		if err := docker.StopVM(ctx, cli, o.Name); err != nil {
 			errs = append(errs, fmt.Errorf("shutting it down: %w", err))
 		}
@@ -385,6 +392,11 @@ func (s *Server) handleRestoreJob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	node, err := s.resolveNode(r.URL.Query().Get("node"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s.job(name))
+	json.NewEncoder(w).Encode(s.job(node, name))
 }

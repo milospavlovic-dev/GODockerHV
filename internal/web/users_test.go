@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"dockerhv/internal/auth"
 )
@@ -133,4 +134,49 @@ func TestChangeOwnPasswordKeepsThisTabAndEndsOthers(t *testing.T) {
 		}
 	}
 	login(t, h, "op1", "new-operator-password")
+}
+
+func TestOpenConsoleEndsWithItsUsersSession(t *testing.T) {
+	s, _ := newAuthServer(t)
+	h := s.Handler()
+	now := time.Now()
+	open := func() (string, auth.Session) {
+		token := login(t, h, "op1", "operator-password").Value
+		sess, _ := s.auth.sessions.Peek(token)
+		return token, sess
+	}
+
+	token, sess := open()
+	if !s.consoleAllowed(token, &sess, now) {
+		t.Errorf("a fresh session's console was closed")
+	}
+	s.auth.sessions.Get(token, now.Add(auth.SessionIdle+time.Minute), false) // the dashboard's poll ends it
+	if !s.consoleAllowed(token, &sess, now.Add(auth.SessionIdle+time.Minute)) {
+		t.Errorf("closed for no clicks in the dashboard")
+	}
+	if s.consoleAllowed(token, &sess, now.Add(auth.SessionMaxAge+time.Minute)) {
+		t.Errorf("open past the longest session")
+	}
+
+	token, sess = open()
+	s.auth.sessions.Delete(token)
+	if s.consoleAllowed(token, &sess, now) {
+		t.Errorf("open after a logout")
+	}
+
+	token, sess = open()
+	admin := login(t, h, "admin1", "admin-password")
+	if rec := call(h, "DELETE", "/api/users/op1", `{"admin_password":"admin-password"}`, admin); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete op1 = %d %s", rec.Code, rec.Body.String())
+	}
+	if s.consoleAllowed(token, &sess, now) {
+		t.Errorf("open after its user was deleted")
+	}
+}
+
+func TestNoOtherSiteMayFrameTheDashboard(t *testing.T) {
+	s, _ := newAuthServer(t)
+	if got := call(s.Handler(), "GET", "/login", "", nil).Header().Get("Content-Security-Policy"); got != "frame-ancestors 'self'" {
+		t.Errorf("Content-Security-Policy = %q", got)
+	}
 }

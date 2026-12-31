@@ -49,9 +49,24 @@ type Allocation struct {
 type vmMeta struct {
 	DiskSize       string   `json:"disk_size"`
 	ExtraDiskSizes []string `json:"extra_disk_sizes"`
+	ExtraDiskIndex []int    `json:"extra_disk_index"`
 	Cores          int      `json:"cores"`
 	Threads        int      `json:"threads"`
 	RAMGB          int      `json:"ram_gb"`
+}
+
+// ExtraDiskIndex gives the N of each extra disk's <name>-dataN.qcow2: saved
+// is vm.json's extra_disk_index, which a VM whose disks never changed
+// doesn't have (they are 1, 2, 3… then).
+func ExtraDiskIndex(saved []int, disks int) []int {
+	if len(saved) == disks {
+		return saved
+	}
+	out := make([]int, disks)
+	for i := range out {
+		out[i] = i + 1
+	}
+	return out
 }
 
 // readAllocation resolves a VM's originally-assigned CPU/RAM/disk sizing,
@@ -111,8 +126,8 @@ func allocationFromMeta(data []byte, vmName string, sizeOf func(basename string)
 		alloc.Disks = append(alloc.Disks, DiskUsage{Label: label, AllocMB: bytes / (1024 * 1024), UsedMB: usedMB})
 	}
 	addDisk("boot", vmName, meta.DiskSize)
-	for i, size := range meta.ExtraDiskSizes {
-		addDisk(fmt.Sprintf("data%d", i+1), fmt.Sprintf("%s-data%d", vmName, i+1), size)
+	for i, n := range ExtraDiskIndex(meta.ExtraDiskIndex, len(meta.ExtraDiskSizes)) {
+		addDisk(fmt.Sprintf("data%d", n), fmt.Sprintf("%s-data%d", vmName, n), meta.ExtraDiskSizes[i])
 	}
 
 	return alloc, true

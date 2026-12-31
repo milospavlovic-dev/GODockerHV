@@ -1,5 +1,5 @@
 import { loadSession, session } from "./session.js";
-import { initSections, poll } from "./host-sections.js";
+import { initSections, poll, pollTick } from "./host-sections.js";
 import { reloadNetworkList } from "./dialogs/networks.js";
 import "./dialogs/shared-addresses.js";
 import "./dialogs/hosts.js";
@@ -15,7 +15,7 @@ const POLL_INTERVAL_MS = 3000;
 await loadSession();
 await initSections();
 poll();
-setInterval(poll, POLL_INTERVAL_MS);
+setInterval(pollTick, POLL_INTERVAL_MS);
 
 reloadNetworkList();
 

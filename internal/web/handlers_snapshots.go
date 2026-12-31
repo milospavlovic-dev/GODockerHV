@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -12,37 +13,44 @@ import (
 
 // requireStoppedForSnapshot mirrors the bash app's require_stopped_for_snapshot():
 // qemu-img needs exclusive access to the qcow2 file, which a running VM's
-// QEMU process holds open.
-func (s *Server) requireStoppedForSnapshot(w http.ResponseWriter, r *http.Request, name string) (cli *client.Client, diskDir string, ok bool) {
-	_, cli, err := s.resolveVMNode(r.Context(), name)
+// QEMU process holds open. The VM stays locked until unlock is called.
+func (s *Server) requireStoppedForSnapshot(w http.ResponseWriter, r *http.Request, name string) (cli *client.Client, diskDir string, unlock func(), ok bool) {
+	node, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
-		return nil, "", false
+		return nil, "", nil, false
 	}
-	if err := s.vmBusy(r.Context(), cli, name); err != nil {
+	unlock, err = s.holdVM(r.Context(), node, cli, name, "snapshot change")
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
-		return nil, "", false
+		return nil, "", nil, false
 	}
+	release := unlock
+	defer func() {
+		if !ok {
+			release()
+		}
+	}()
 	vmInfo, err := docker.GetVM(r.Context(), cli, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return nil, "", false
+		return nil, "", nil, false
 	}
-	if vmInfo.Status == "running" {
+	if !stoppedStates[vmInfo.Status] {
 		http.Error(w, name+" must be stopped before managing snapshots (the disk file needs to be free)", http.StatusConflict)
-		return nil, "", false
+		return nil, "", nil, false
 	}
 	diskDir, err = docker.DiskDir(r.Context(), cli, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return nil, "", false
+		return nil, "", nil, false
 	}
-	return cli, diskDir, true
+	return cli, diskDir, unlock, true
 }
 
 func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	_, cli, err := s.resolveVMNode(r.Context(), name)
+	_, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -76,10 +84,11 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	cli, diskDir, ok := s.requireStoppedForSnapshot(w, r, name)
+	cli, diskDir, unlock, ok := s.requireStoppedForSnapshot(w, r, name)
 	if !ok {
 		return
 	}
+	defer unlock()
 	existing, err := docker.ListSnapshots(r.Context(), cli, name, diskDir)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -91,7 +100,7 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := docker.CreateSnapshot(r.Context(), cli, name, diskDir, body.Name); err != nil {
+	if err := docker.CreateSnapshot(context.WithoutCancel(r.Context()), cli, name, diskDir, body.Name); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -101,11 +110,14 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	snap := r.PathValue("snap")
-	cli, diskDir, ok := s.requireStoppedForSnapshot(w, r, name)
+	cli, diskDir, unlock, ok := s.requireStoppedForSnapshot(w, r, name)
 	if !ok {
 		return
 	}
-	if err := docker.RestoreSnapshot(r.Context(), cli, name, diskDir, snap); err != nil {
+	defer unlock()
+	// Not the request's context: qemu-img killed half-way through a change
+	// leaves a damaged disk.
+	if err := docker.RestoreSnapshot(context.WithoutCancel(r.Context()), cli, name, diskDir, snap); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -115,11 +127,12 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	snap := r.PathValue("snap")
-	cli, diskDir, ok := s.requireStoppedForSnapshot(w, r, name)
+	cli, diskDir, unlock, ok := s.requireStoppedForSnapshot(w, r, name)
 	if !ok {
 		return
 	}
-	if err := docker.DeleteSnapshot(r.Context(), cli, name, diskDir, snap); err != nil {
+	defer unlock()
+	if err := docker.DeleteSnapshot(context.WithoutCancel(r.Context()), cli, name, diskDir, snap); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

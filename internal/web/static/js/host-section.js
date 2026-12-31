@@ -1,13 +1,13 @@
 import { showAlert, askConfirm } from "./dialogs/notice.js";
 import { callAPI, callAPIJSON, POLL } from "./api.js";
-import { escapeHtml, portCell, mbToGB, buildProgressBar, vmMetrics, vmAddress, ipSortKey } from "./format.js";
+import { escapeHtml, vmURL, portCell, mbToGB, buildProgressBar, vmMetrics, vmAddress, ipSortKey, isOff } from "./format.js";
 import { showVNCPassword } from "./dialogs/vnc-password.js";
 import { openVMLog } from "./dialogs/vm-log.js";
 import { openDeleteDialog } from "./dialogs/delete.js";
 import { openSnapshotsDialog } from "./dialogs/snapshots.js";
 import { openBackupsDialog } from "./dialogs/backups.js";
 import { openModifyDialog } from "./dialogs/modify.js";
-import { networkOptionsHTML, loadRemoteNetworks } from "./dialogs/networks.js";
+import { networkOptionsHTML, loadRemoteNetworks, hasRemoteNetworks } from "./dialogs/networks.js";
 import { openVMStacks } from "./dialogs/vm-stacks.js";
 import { isLocalIPNetwork, openLocalIPDialog } from "./dialogs/local-ip.js";
 import { fetchImageStatus, runImageBuild } from "./dialogs/build-log.js";
@@ -18,6 +18,7 @@ import { poll } from "./host-sections.js";
 import { isAdmin } from "./session.js";
 import { ICONS } from "./icons.js";
 import { createStacksView } from "./stacks-table.js";
+import { steadyRows } from "./steady-rows.js";
 
 const SORT_KEYS = {
   name: (vm) => vm.name.toLowerCase(),
@@ -50,7 +51,7 @@ function modifyButton(vm, isRunning) {
   return `<button data-action="modify" class="icon-btn admin-only needs-modify" ${dis} title="${title}" aria-label="${title}">${ICONS.modify}<span class="needs-modify-mark" aria-hidden="true">!</span></button>`;
 }
 
-// Names whose graceful Stop is still waiting for the guest to shut down;
+// VMs (by vmURL) whose graceful Stop is still waiting for the guest to shut down;
 // module-level so a poll() re-render keeps showing "Stopping…".
 const stopping = new Set();
 
@@ -123,6 +124,7 @@ export function createHostSection(node, sectionEl) {
   // doesn't exist yet, Rebuild only once it does. Runs once at section
   // creation (see the call at the bottom of this function) and again
   // after a build finishes; no periodic re-check on every 3s poll tick.
+  let imageKnown = false;
   async function refreshImageStatus() {
     let status;
     try {
@@ -130,6 +132,7 @@ export function createHostSection(node, sectionEl) {
     } catch (_) {
       return; // non-critical — leave the last-known state showing
     }
+    imageKnown = true;
     imageCreateBtn.disabled = status.exists;
     imageCreateBtn.title = status.exists ? "The image exists: Rebuild updates it" : "Build the VM image on this host";
     imageRebuildBtn.disabled = !status.exists;
@@ -183,32 +186,35 @@ export function createHostSection(node, sectionEl) {
   });
   updateSortIndicators();
 
-  async function startVM(name) {
+  async function startVM(vm) {
+    const name = vm.name;
     try {
-      await callAPI(`/api/vms/${encodeURIComponent(name)}/start`, { method: "POST" });
+      await callAPI(vmURL(vm, "/start"), { method: "POST" });
     } catch (err) {
       showAlert(`Failed to start ${name}: ${err.message}`);
     }
     poll();
   }
 
-  async function stopVM(name, force) {
+  async function stopVM(vm, force) {
+    const name = vm.name;
     if (force && !(await askConfirm(`The guest is not shut down: like pulling the power cord. Use it only when Stop doesn't work.`, { title: `Force stop ${name}?`, ok: "Force stop", danger: true }))) return;
-    if (!force) stopping.add(name);
+    if (!force) stopping.add(vmURL(vm));
     poll();
     try {
-      await callAPI(`/api/vms/${encodeURIComponent(name)}/stop${force ? "?force=true" : ""}`, { method: "POST" });
+      await callAPI(vmURL(vm, "/stop", force ? { force: "true" } : {}), { method: "POST" });
     } catch (err) {
       showAlert(`Failed to stop ${name}: ${err.message}`);
     } finally {
-      if (!force) stopping.delete(name);
+      if (!force) stopping.delete(vmURL(vm));
     }
     poll();
   }
 
-  async function setAutostart(name, enabled) {
+  async function setAutostart(vm, enabled) {
+    const name = vm.name;
     try {
-      await callAPI(`/api/vms/${encodeURIComponent(name)}/autostart`, {
+      await callAPI(vmURL(vm, "/autostart"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
@@ -225,22 +231,23 @@ export function createHostSection(node, sectionEl) {
   // The console page (static/console.html) opens noVNC and answers its
   // password prompt itself.
   function openVNC(vm) {
-    window.open(`/static/console.html?vm=${encodeURIComponent(vm.name)}`, "_blank");
+    window.open(`/static/console.html?${new URLSearchParams({ vm: vm.name, node: vm.node })}`, "_blank");
   }
 
   // Changes an existing (stopped) VM's network assignment, reverting the
   // dropdown if the backend rejects it (e.g. the VM is running).
-  async function setVMNetwork(name, network, selectEl) {
+  async function setVMNetwork(vm, network, selectEl) {
+    const name = vm.name;
     const prevVM = lastVMs.find((v) => v.name === name);
     const prev = (prevVM && prevVM.network) || "Docker";
     if (isLocalIPNetwork(network)) {
-      const saved = await openLocalIPDialog(name);
+      const saved = await openLocalIPDialog(vm);
       if (!saved) selectEl.value = prev;
       poll();
       return;
     }
     try {
-      await callAPI(`/api/vms/${encodeURIComponent(name)}/network`, {
+      await callAPI(vmURL(vm, "/network"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ network }),
@@ -275,8 +282,14 @@ export function createHostSection(node, sectionEl) {
     return `<span class="stat stat-stacks"><span class="stat-label">Stacks</span> ${marks || ""}${ports}${btn}</span>`;
   }
 
+  const drawRows = steadyRows(bodyEl, () => fillRows(lastVMs));
+
   function renderRows(vms) {
     lastVMs = vms;
+    drawRows();
+  }
+
+  function fillRows(vms) {
     if (sortColumn) {
       const key = SORT_KEYS[sortColumn];
       vms = [...vms].sort((a, b) => {
@@ -303,6 +316,7 @@ export function createHostSection(node, sectionEl) {
       // toggles, never hidden/reordered, so the positions stay the same for
       // muscle memory (user feedback: a moving button set invites mis-clicks).
       const isRunning = vm.status === "running";
+      const isUp = !isOff(vm.status); // also paused or restarting
       const dis = (cond) => (cond ? "disabled" : "");
 
       const alloc = vm.allocation || {};
@@ -324,6 +338,7 @@ export function createHostSection(node, sectionEl) {
       const addr = vmAddress(vm, node);
 
       tr.classList.add("vm-row");
+      tr.dataset.key = vm.name;
       tr.classList.toggle("high-load", isRunning && cpu > 80);
 
       const cpuInfo = alloc.cores
@@ -360,7 +375,7 @@ export function createHostSection(node, sectionEl) {
         <td class="name-cell" title="${escapeHtml(vm.name)}${vm.cluster ? ` — a node of Kubernetes cluster ${escapeHtml(vm.cluster)}` : ""}">${escapeHtml(vm.name)}</td>
         <td>${escapeHtml(vm.os_type)}${vm.cluster ? `<span class="vm-cluster-mark" title="A node of Kubernetes cluster ${escapeHtml(vm.cluster)} (Clusters)">k8s</span>` : ""}</td>
         <td class="status-${vm.status}"><span class="status-badge status-badge-${vm.status}">${vm.status}</span></td>
-        <td class="mono-cell"><select data-action="network" ${dis(isRunning || !isAdmin())} title="${!isAdmin() ? "Only an admin can change the network" : isRunning ? "Stop the VM first to change its network" : "Network"}">${networkOptionsHTML(vm.network, node.name)}</select></td>
+        <td class="mono-cell"><select data-action="network" ${dis(isUp || !isAdmin())} title="${!isAdmin() ? "Only an admin can change the network" : isUp ? "Stop the VM first to change its network" : "Network"}">${networkOptionsHTML(vm.network, node)}</select></td>
         <td class="mono-cell" title="${escapeHtml(addr.title)}">${escapeHtml(addr.text)}</td>
         <td class="mono-cell">${vm.vnc_raw_port ? `<button type="button" class="port-link" data-action="vnc-password" title="Port for a VNC client (e.g. Remmina): click for the VM's VNC password">${vm.vnc_raw_port}</button>` : "—"}</td>
         <td>${portCell(vm.rdp_port)}</td>
@@ -369,36 +384,36 @@ export function createHostSection(node, sectionEl) {
         <td>
           <div class="actions-cell">
             <span class="actions-group">
-              <button data-action="start" class="icon-btn start-btn" ${dis(isRunning)} title="${isRunning ? "Start: already running" : "Start"}" aria-label="Start">${ICONS.start}</button>
-              <button data-action="stop" class="icon-btn stop-btn${stopping.has(vm.name) ? " busy" : ""}" ${dis(!isRunning || stopping.has(vm.name))} title="${stopping.has(vm.name) ? "Stopping…" : isRunning ? "Stop: shut down the guest OS (ACPI power button), up to 170 s" : "Stop: not running"}" aria-label="Stop">${ICONS.stop}</button>
-              <button data-action="force-stop" class="icon-btn force-stop-btn" ${dis(!isRunning)} title="${isRunning ? "Force stop: quit the VM at once, without shutting the guest down" : "Force stop: not running"}" aria-label="Force stop">${ICONS.forceStop}</button>
+              <button data-action="start" class="icon-btn start-btn" ${dis(isUp)} title="${isUp ? "Start: already running" : "Start"}" aria-label="Start">${ICONS.start}</button>
+              <button data-action="stop" class="icon-btn stop-btn${stopping.has(vmURL(vm)) ? " busy" : ""}" ${dis(!isUp || stopping.has(vmURL(vm)))} title="${stopping.has(vmURL(vm)) ? "Stopping…" : isUp ? "Stop: shut down the guest OS (ACPI power button), up to 170 s" : "Stop: not running"}" aria-label="Stop">${ICONS.stop}</button>
+              <button data-action="force-stop" class="icon-btn force-stop-btn" ${dis(!isUp)} title="${isUp ? "Force stop: quit the VM at once, without shutting the guest down" : "Force stop: not running"}" aria-label="Force stop">${ICONS.forceStop}</button>
             </span>
             <span class="actions-group">
-              <button data-action="snapshots" ${dis(isRunning)} title="${isRunning ? "Snapshots: stop the VM first" : "Snapshots of the VM's disks"}">Snapshots</button>
+              <button data-action="snapshots" ${dis(isUp)} title="${isUp ? "Snapshots: stop the VM first" : "Snapshots of the VM's disks"}">Snapshots</button>
               <button data-action="backups" ${backupButtonAttrs(vm)}>Backups</button>
               <button data-action="log" class="icon-btn" title="Log: output of start.sh and QEMU" aria-label="Log">${ICONS.log}</button>
             </span>
             <span class="actions-group">
               <button data-action="vnc" ${dis(!isRunning || !vm.vnc_port)} title="${!isRunning ? "noVNC: start the VM first" : vm.vnc_port ? "Open the console in the browser" : "noVNC: this VM has no console port"}">noVNC</button>
             </span>
-            ${modifyButton(vm, isRunning)}
+            ${modifyButton(vm, isUp)}
             <button data-action="delete" class="icon-btn delete-btn admin-only" title="Delete" aria-label="Delete">${ICONS.delete}</button>
           </div>
         </td>
       `;
 
-      tr.querySelector('[data-action="start"]').addEventListener("click", () => startVM(vm.name));
-      tr.querySelector('[data-action="stop"]').addEventListener("click", () => stopVM(vm.name, false));
-      tr.querySelector('[data-action="force-stop"]').addEventListener("click", () => stopVM(vm.name, true));
+      tr.querySelector('[data-action="start"]').addEventListener("click", () => startVM(vm));
+      tr.querySelector('[data-action="stop"]').addEventListener("click", () => stopVM(vm, false));
+      tr.querySelector('[data-action="force-stop"]').addEventListener("click", () => stopVM(vm, true));
       tr.querySelector('[data-action="vnc"]').addEventListener("click", () => openVNC(vm));
-      tr.querySelector('[data-action="vnc-password"]')?.addEventListener("click", () => showVNCPassword(vm.name));
-      tr.querySelector('[data-action="log"]').addEventListener("click", () => openVMLog(vm.name));
-      tr.querySelector('[data-action="snapshots"]').addEventListener("click", () => openSnapshotsDialog(vm.name));
-      tr.querySelector('[data-action="backups"]').addEventListener("click", () => openBackupsDialog(vm.name));
-      tr.querySelector('[data-action="modify"]').addEventListener("click", () => openModifyDialog(vm.name));
-      tr.querySelector('[data-action="delete"]').addEventListener("click", () => openDeleteDialog(vm.name, vm.cluster));
-      tr.querySelector('[data-action="autostart"]').addEventListener("change", (e) => setAutostart(vm.name, e.target.checked));
-      tr.querySelector('[data-action="network"]').addEventListener("change", (e) => setVMNetwork(vm.name, e.target.value, e.target));
+      tr.querySelector('[data-action="vnc-password"]')?.addEventListener("click", () => showVNCPassword(vm));
+      tr.querySelector('[data-action="log"]').addEventListener("click", () => openVMLog(vm));
+      tr.querySelector('[data-action="snapshots"]').addEventListener("click", () => openSnapshotsDialog(vm));
+      tr.querySelector('[data-action="backups"]').addEventListener("click", () => openBackupsDialog(vm));
+      tr.querySelector('[data-action="modify"]').addEventListener("click", () => openModifyDialog(vm));
+      tr.querySelector('[data-action="delete"]').addEventListener("click", () => openDeleteDialog(vm));
+      tr.querySelector('[data-action="autostart"]').addEventListener("change", (e) => setAutostart(vm, e.target.checked));
+      tr.querySelector('[data-action="network"]').addEventListener("change", (e) => setVMNetwork(vm, e.target.value, e.target));
 
       bodyEl.appendChild(tr);
 
@@ -407,6 +422,7 @@ export function createHostSection(node, sectionEl) {
       // one line (user feedback, 2026-07-22).
       const statsRow = document.createElement("tr");
       statsRow.classList.add("vm-stats-row");
+      statsRow.dataset.key = `${vm.name}/stats`;
       statsRow.classList.toggle("high-load", isRunning && cpu > 80);
       statsRow.innerHTML = `
         <td colspan="10">
@@ -455,7 +471,7 @@ export function createHostSection(node, sectionEl) {
     const own = stacks.filter((s) => !s.helper);
     hasStacks = own.length > 0;
     tabsEl.hidden = !hasStacks && !isAdmin();
-    setTabCount(stacksTabBtn, own.length, own.some((s) => s.state !== "stopped"));
+    setTabCount(stacksTabBtn, own.length, own.some((s) => s.state !== "stopped" && s.state !== "down"));
     showTab(localStorage.getItem(tabKey) || "vms");
     stacksView.renderRows(stacks);
   }
@@ -483,6 +499,10 @@ export function createHostSection(node, sectionEl) {
     } catch (_) {
       return; // non-critical — leave the last-known values showing
     }
+    // The host answers: ask again for what failed while it did not.
+    if (node.ssh_host && !hasRemoteNetworks(node.name)) loadRemoteNetworks(node.name);
+    if (!imageKnown) refreshImageStatus();
+    stacksView.loadMissing();
     hostNameEl.textContent = info.hostname;
     hostOsEl.textContent = hostOsEl.title = info.os_name;
     hostKernelEl.textContent = hostKernelEl.title = `kernel ${info.kernel}`;

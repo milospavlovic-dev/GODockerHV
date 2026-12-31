@@ -3,6 +3,9 @@ package docker
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
+	"sync"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
@@ -22,13 +25,63 @@ const LANNetworkName = "godockerhv-lan"
 // only a bridge member; the guest's own DHCP-negotiated IP over the bridged
 // tap is what matters).
 func EnsureLANNetwork(ctx context.Context, cli *client.Client, parentIface string) (string, error) {
-	if insp, err := cli.NetworkInspect(ctx, LANNetworkName, network.InspectOptions{}); err == nil {
-		return insp.ID, nil
-	} else if !client.IsErrNotFound(err) {
+	return ensureLAN(ctx, cli, parentIface, IsEthernet(parentIface), cardWorks)
+}
+
+var lanMu sync.Mutex
+
+// ensureLAN keeps the network on its card for as long as that card works,
+// whatever has the default route now (a VPN, a second card).
+func ensureLAN(ctx context.Context, cli *client.Client, parentIface string, usable bool, works func(string) bool) (string, error) {
+	lanMu.Lock()
+	defer lanMu.Unlock()
+	insp, err := cli.NetworkInspect(ctx, LANNetworkName, network.InspectOptions{})
+	if client.IsErrNotFound(err) {
+		if !usable {
+			return "", fmt.Errorf("\"Local network\" needs a network card, and the default route goes through %s: disconnect the VPN and try again", parentIface)
+		}
+		return createMacvlan(ctx, cli, LANNetworkName, parentIface)
+	}
+	if err != nil {
 		return "", err
 	}
+	old := insp.Options["parent"]
+	if old == "" || old == parentIface || works(old) {
+		return insp.ID, nil
+	}
+	if !usable {
+		return "", fmt.Errorf("the network card of \"Local network\", %s, can't be used now, and %s can't take its place", old, parentIface)
+	}
+	// Stopped VMs get the new network when they start (ErrNetworkGone).
+	if len(insp.Containers) > 0 {
+		return "", fmt.Errorf("the host's network card is %s now, but \"Local network\" still uses %s: stop the VMs on it and try again", parentIface, old)
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := cli.NetworkRemove(ctx, insp.ID); err != nil {
+		return "", fmt.Errorf("moving \"Local network\" from %s to %s: %w", old, parentIface, err)
+	}
+	return createMacvlan(ctx, cli, LANNetworkName, parentIface)
+}
 
-	resp, err := cli.NetworkCreate(ctx, LANNetworkName, network.CreateOptions{
+// cardWorks says whether a macvlan on this network card of this machine
+// works: it is connected and not a port of a bridge or bond.
+func cardWorks(iface string) bool {
+	if !IsEthernet(iface) {
+		return false
+	}
+	if _, err := os.Lstat("/sys/class/net/" + iface + "/master"); err == nil {
+		return false
+	}
+	state, err := os.ReadFile("/sys/class/net/" + iface + "/operstate")
+	if err != nil {
+		return false
+	}
+	s := strings.TrimSpace(string(state))
+	return s != "down" && s != "lowerlayerdown" && s != "notpresent"
+}
+
+func createMacvlan(ctx context.Context, cli *client.Client, name, parentIface string) (string, error) {
+	resp, err := cli.NetworkCreate(ctx, name, network.CreateOptions{
 		Driver:  "macvlan",
 		Options: map[string]string{"parent": parentIface},
 	})
@@ -36,6 +89,17 @@ func EnsureLANNetwork(ctx context.Context, cli *client.Client, parentIface strin
 		return "", err
 	}
 	return resp.ID, nil
+}
+
+// IsEthernet says whether iface of this machine is a network card or a
+// bridge, not a VPN's tunnel.
+func IsEthernet(iface string) bool {
+	kind, err := os.ReadFile("/sys/class/net/" + iface + "/type")
+	if err != nil || strings.TrimSpace(string(kind)) != "1" {
+		return false
+	}
+	_, err = os.Stat("/sys/class/net/" + iface + "/tun_flags")
+	return err != nil
 }
 
 // RoutedNetworkName is the Docker network behind GODockerHV's "Local IP"
@@ -86,6 +150,9 @@ func ContainersWithLocalIP(ctx context.Context, cli *client.Client, ip string) (
 	}
 	var names []string
 	for _, c := range list {
+		if isNew(c) {
+			continue
+		}
 		names = append(names, containerName(c))
 	}
 	return names, nil

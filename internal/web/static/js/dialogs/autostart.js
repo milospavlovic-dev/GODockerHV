@@ -13,6 +13,7 @@ const cancelBtn = document.getElementById("autostart-cancel-btn");
 const openBtn = document.getElementById("autostart-btn");
 
 let nodeName = "";
+let opened = 0; // counts openings: an answer for an earlier one is dropped
 let entries = []; // [{name, delay}] in start order
 
 function render() {
@@ -51,9 +52,11 @@ export async function openAutostart(name) {
   statusEl.textContent = "";
   rowsEl.innerHTML = `<tr><td colspan="4">Loading…</td></tr>`;
   saveBtn.disabled = true;
+  const mine = ++opened;
   dialog.showModal();
   try {
     const [nodes, vms] = await Promise.all([callAPIJSON("/api/nodes"), callAPIJSON("/api/vms")]);
+    if (mine !== opened) return;
     const node = nodes.find((n) => (name ? n.name === name : !n.ssh_host));
     nodeName = node ? node.name : name || "";
     hostEl.textContent = nodeName;
@@ -64,7 +67,7 @@ export async function openAutostart(name) {
     saveBtn.disabled = false;
     render();
   } catch (err) {
-    rowsEl.innerHTML = `<tr><td colspan="4">Failed to load: ${escapeHtml(err.message)}</td></tr>`;
+    if (mine === opened) rowsEl.innerHTML = `<tr><td colspan="4">Failed to load: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 

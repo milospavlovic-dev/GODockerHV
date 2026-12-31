@@ -19,6 +19,26 @@ import (
 	"dockerhv/internal/vm"
 )
 
+// claimCluster is ownCluster for a change: it also starts the cluster's
+// job, which release gives back when the change is refused.
+func (s *Server) claimCluster(w http.ResponseWriter, r *http.Request) (e clusterEntry, release func(), ok bool) {
+	name := r.PathValue("name")
+	if e, ok = s.ownCluster(w, r); !ok {
+		return e, nil, false
+	}
+	if !s.clusterJobs.begin(name) {
+		http.Error(w, "cluster "+name+" is busy", http.StatusConflict)
+		return e, nil, false
+	}
+	// Read again: the job that just ended may have changed the cluster.
+	if e, ok = s.ownCluster(w, r); !ok {
+		s.clusterJobs.cancel(name)
+		return e, nil, false
+	}
+	release = func() { s.clusterJobs.cancel(name) }
+	return e, release, true
+}
+
 // ownCluster loads a cluster this app made. Adding, removing and upgrading
 // change its file, its token and its network, so only that app may.
 func (s *Server) ownCluster(w http.ResponseWriter, r *http.Request) (clusterEntry, bool) {
@@ -43,7 +63,9 @@ func (s *Server) ownCluster(w http.ResponseWriter, r *http.Request) (clusterEntr
 // audit log (the request's own line only says it started).
 func (s *Server) runClusterJob(r *http.Request, key, action, detail, done string, timeout time.Duration, f func(context.Context) error) {
 	entry := jobAuditEntry(r, action, key, detail)
+	finished := s.working()
 	go func() {
+		defer finished()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		err := f(ctx)
@@ -134,10 +156,16 @@ func (s *Server) handleClusterAddNode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	e, ok := s.ownCluster(w, r)
+	e, release, ok := s.claimCluster(w, r)
 	if !ok {
 		return
 	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	c := e.c
 	img, err := vm.LookupCloudImage(c.Image)
 	if err != nil {
@@ -219,10 +247,7 @@ func (s *Server) handleClusterAddNode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if !s.clusterJobs.begin(c.Name) {
-		http.Error(w, "cluster "+c.Name+" is busy", http.StatusConflict)
-		return
-	}
+	started = true
 	s.runClusterJob(r, c.Name, "Add cluster node", n.VM, n.VM+" joined", 30*time.Minute, func(ctx context.Context) error {
 		return s.addClusterNode(ctx, p, n, node, cli)
 	})
@@ -256,7 +281,7 @@ func (s *Server) addClusterNode(ctx context.Context, p *clusterPlan, n k8s.Node,
 	if err != nil {
 		return err
 	}
-	if _, err := vm.Create(ctx, cli, node, networks, req); err != nil {
+	if _, err := s.createVM(ctx, node, cli, networks, req, true); err != nil {
 		return fmt.Errorf("creating %s: %w", n.VM, err)
 	}
 	c.Nodes = append(c.Nodes, n)
@@ -291,10 +316,16 @@ func (s *Server) addClusterNode(ctx context.Context, p *clusterPlan, n k8s.Node,
 }
 
 func (s *Server) handleClusterRemoveNode(w http.ResponseWriter, r *http.Request) {
-	e, ok := s.ownCluster(w, r)
+	e, release, ok := s.claimCluster(w, r)
 	if !ok {
 		return
 	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	c := e.c
 	vmName := r.PathValue("vm")
 	i := slices.IndexFunc(c.Nodes, func(n k8s.Node) bool { return n.VM == vmName })
@@ -312,10 +343,7 @@ func (s *Server) handleClusterRemoveNode(w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	if !s.clusterJobs.begin(c.Name) {
-		http.Error(w, "cluster "+c.Name+" is busy", http.StatusConflict)
-		return
-	}
+	started = true
 	s.runClusterJob(r, c.Name, "Remove cluster node", vmName, vmName+" removed", 15*time.Minute, func(ctx context.Context) error {
 		return s.removeClusterNode(ctx, c, target, node)
 	})
@@ -393,10 +421,16 @@ func (s *Server) handleClusterUpgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	e, ok := s.ownCluster(w, r)
+	e, release, ok := s.claimCluster(w, r)
 	if !ok {
 		return
 	}
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	channels, err := k3sChannelMap(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -411,10 +445,7 @@ func (s *Server) handleClusterUpgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	if !s.clusterJobs.begin(e.c.Name) {
-		http.Error(w, "cluster "+e.c.Name+" is busy", http.StatusConflict)
-		return
-	}
+	started = true
 	s.runClusterJob(r, e.c.Name, "Upgrade k3s", body.Version, "upgraded to "+body.Version, 90*time.Minute, func(ctx context.Context) error {
 		return s.upgradeCluster(ctx, e, vms, body.Version)
 	})

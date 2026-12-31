@@ -1,6 +1,6 @@
 #!/bin/bash
 exec 2>&1
-
+{{template "early-stop"}}
 echo "[INFO] The VM clock starts at $(date '+%F %T %Z'), the local time of the host."
 
 echo "[INFO] Creating working directories..."

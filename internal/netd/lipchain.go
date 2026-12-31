@@ -17,17 +17,22 @@ import (
 // the shared DOCKER-USER (rules inserted at the top) can't promise.
 const lipChain = "GODOCKERHV-LIP"
 
-// ChainWanted lists lipChain's rules as `iptables -S` prints them.
-func ChainWanted(entries []Entry) []string {
-	if len(entries) == 0 {
+// ChainWanted lists lipChain's rules as `iptables -S` prints them. guests
+// says that a Local IP VM runs, also one left out of entries (its uplink is
+// down): the bridge stays closed then, only without a way out for that VM.
+// The guests' traffic among themselves comes here only on a host whose
+// bridges go through iptables (br_netfilter, which Kubernetes turns on).
+func ChainWanted(entries []Entry, guests bool, bridge string) []string {
+	if len(entries) == 0 && !guests {
 		return nil
 	}
 	var ls []string
 	for _, e := range entries {
-		ls = append(ls, fmt.Sprintf("-A %s -s %s/32 -o %s -j RETURN", lipChain, e.IP, e.Uplink.Iface))
+		ls = append(ls, fmt.Sprintf("-A %s -s %s/32 -o %s -j RETURN", lipChain, e.IP, e.Uplink.Iface),
+			fmt.Sprintf("-A %s -s %s/32 -o %s -j RETURN", lipChain, e.IP, bridge))
 	}
 	sort.Strings(ls)
-	return append(ls, "-A "+lipChain+" -j DROP")
+	return append(slices.Compact(ls), "-A "+lipChain+" -j DROP")
 }
 
 // ParseChain keeps the rule lines of `iptables -S GODOCKERHV-LIP`.

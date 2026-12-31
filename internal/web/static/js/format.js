@@ -30,16 +30,23 @@ export function normalizeDiskSize(raw) {
   return raw + "G";
 }
 
+// The API address of something of a VM. It always names the host: VMs on two
+// hosts can have the same name. suffix starts with "/" or is empty.
+export function vmURL(vm, suffix = "", params = {}) {
+  const query = new URLSearchParams({ node: vm.node, ...params });
+  return `/api/vms/${encodeURIComponent(vm.name)}${suffix}?${query}`;
+}
+
 // Shared by every "add item / remove item" list in the wizard and Modify
 // dialog (ISOs, extra disks) — renders items into listEl with a Remove
 // button that splices items in place and re-renders via onChange (pass the
 // calling function itself so re-adds pick up the same rendering).
-export function renderRemovableList(listEl, items, onChange) {
+export function renderRemovableList(listEl, items, onChange, label = (item) => item) {
   listEl.innerHTML = "";
   items.forEach((item, i) => {
     const li = document.createElement("li");
     const span = document.createElement("span");
-    span.textContent = item;
+    span.textContent = label(item);
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "Remove";
@@ -64,6 +71,12 @@ export function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+// Whether a container of this Docker state is off. A paused one or one that
+// keeps restarting is not: it can be stopped.
+export function isOff(state) {
+  return ["created", "exited", "dead", "removing"].includes(state);
 }
 
 export function portCell(port) {

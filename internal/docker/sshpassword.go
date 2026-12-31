@@ -28,15 +28,9 @@ func dialSSHPassword(sshHost, password string) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parsing ssh_host: %w", err)
 	}
-	port := sp.Port
-	if port == "" {
-		port = "22"
-	}
-
-	addr := net.JoinHostPort(sp.Host, port)
-	client, err := ssh.Dial("tcp", addr, passwordClientConfig(sp.User, password, addr))
+	client, err := sshLogin(sp, password)
 	if err != nil {
-		return nil, fmt.Errorf("ssh dial: %w", err)
+		return nil, err
 	}
 
 	session, err := client.NewSession()
@@ -69,6 +63,31 @@ func dialSSHPassword(sshHost, password string) (net.Conn, error) {
 
 	return &sshSessionConn{client: client, session: session, stdin: stdin, stdout: stdout}, nil
 }
+
+// sshLogin is ssh.Dial with a limit on the whole login: ssh.Dial's own
+// timeout covers only the TCP connect, not a host that then says nothing.
+func sshLogin(sp *cliassh.Spec, password string) (*ssh.Client, error) {
+	port := sp.Port
+	if port == "" {
+		port = "22"
+	}
+	addr := net.JoinHostPort(sp.Host, port)
+	cfg := passwordClientConfig(sp.User, password, addr)
+	conn, err := net.DialTimeout("tcp", addr, cfg.Timeout)
+	if err != nil {
+		return nil, fmt.Errorf("ssh dial: %w", err)
+	}
+	conn.SetDeadline(time.Now().Add(loginTimeout))
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ssh login: %w", err)
+	}
+	conn.SetDeadline(time.Time{})
+	return ssh.NewClient(c, chans, reqs), nil
+}
+
+const loginTimeout = 15 * time.Second
 
 // sshSessionConn adapts an SSH session's stdin/stdout pipes into a net.Conn
 // — the Docker HTTP client only ever calls Read/Write/Close on what

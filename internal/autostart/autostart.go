@@ -26,7 +26,10 @@ import (
 	"dockerhv/internal/docker"
 )
 
-const recordEvery = 5 * time.Second
+const (
+	recordEvery = 5 * time.Second
+	metaWait    = 3 * time.Minute
+)
 
 // VM is one VM as the planner sees it.
 type VM struct {
@@ -36,6 +39,7 @@ type VM struct {
 	Running bool
 	MAC     string // vm.json's network_mac
 	Links   []docker.StackLink
+	Unread  error // why its vm.json could not be read
 }
 
 // Plan returns the VMs to start, in order: ordered, recorded as running
@@ -56,6 +60,18 @@ func Plan(vms []VM, wasRunning map[string]bool) []VM {
 	return out
 }
 
+// unread returns the VMs that ran before but whose order can't be read: they
+// must not drop out of the record.
+func unread(vms []VM, wasRunning map[string]bool) []VM {
+	var out []VM
+	for _, v := range vms {
+		if v.Unread != nil && !v.Running && wasRunning[v.Name] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 type state struct {
 	Running []string `json:"running"`
 }
@@ -67,13 +83,17 @@ func Run(ctx context.Context, cli *client.Client, stateDir, hostRoot string) err
 	statePath := filepath.Join(stateDir, "state.json")
 	was := loadState(statePath)
 
+	docker.SetLockHostRoot(hostRoot)
 	vms, err := list(ctx, cli, hostRoot)
-	for err != nil {
-		log.Printf("listing VMs: %v", err)
-		select {
-		case <-ctx.Done():
+	// The disk or share with the VMs may be mounted a little after Docker
+	// starts.
+	giveUp := time.Now().Add(metaWait)
+	for err != nil || (len(unread(vms, was)) > 0 && time.Now().Before(giveUp)) {
+		if err != nil {
+			log.Printf("listing VMs: %v", err)
+		}
+		if !sleep(ctx, recordEvery) {
 			return nil
-		case <-time.After(recordEvery):
 		}
 		vms, err = list(ctx, cli, hostRoot)
 	}
@@ -82,6 +102,10 @@ func Run(ctx context.Context, cli *client.Client, stateDir, hostRoot string) err
 	// record, so a shutdown in the middle of the sequence doesn't lose it.
 	pending := map[string]bool{}
 	todo := Plan(vms, was)
+	for _, v := range unread(vms, was) {
+		log.Printf("not starting %s, its order is unknown: %v", v.Name, v.Unread)
+		pending[v.Name] = true
+	}
 	var names []string
 	for _, v := range todo {
 		pending[v.Name] = true
@@ -94,9 +118,7 @@ func Run(ctx context.Context, cli *client.Client, stateDir, hostRoot string) err
 			log.Printf("listing running VMs: %v", err)
 			return
 		}
-		for n := range pending {
-			running[n] = true
-		}
+		keepPending(running, pending)
 		saveState(statePath, running)
 	}
 	record()
@@ -129,6 +151,17 @@ func Run(ctx context.Context, cli *client.Client, stateDir, hostRoot string) err
 	}
 }
 
+// keepPending adds the VMs still waited for to the record. One that runs is
+// waited for no longer: stopped later, it stays stopped.
+func keepPending(running, pending map[string]bool) {
+	for n := range pending {
+		if running[n] {
+			delete(pending, n)
+		}
+		running[n] = true
+	}
+}
+
 func start(ctx context.Context, cli *client.Client, v VM) {
 	name := v.Name
 	// Only this host is known here; the app checks all of its hosts.
@@ -142,7 +175,13 @@ func start(ctx context.Context, cli *client.Client, v VM) {
 		log.Printf("%s: stack networks not there (stack down): %s", name, strings.Join(missing, ", "))
 	}
 	for attempt := 1; attempt <= 3; attempt++ {
-		err := docker.StartVM(ctx, cli, name)
+		held, locked, err := docker.VMLocked(ctx, cli, name)
+		if err == nil && locked {
+			err = held.Error(name)
+		}
+		if err == nil {
+			err = docker.StartVM(ctx, cli, name)
+		}
 		if err == nil {
 			log.Printf("started %s", name)
 			return
@@ -173,7 +212,11 @@ func list(ctx context.Context, cli *client.Client, hostRoot string) ([]VM, error
 	for _, v := range vms {
 		entry := VM{Name: v.Name, Running: v.Status == "running"}
 		if f := v.MetaFile(); f != "" {
-			if data, err := os.ReadFile(filepath.Join(hostRoot, f)); err == nil {
+			if data, err := docker.ReadMetaFile(filepath.Join(hostRoot, f)); err != nil {
+				entry.Unread = err
+			} else if data == nil {
+				log.Printf("%s has no vm.json, so no autostart order", v.Name)
+			} else {
 				meta := docker.ParseMeta(data)
 				entry.Order, entry.Delay, entry.MAC, entry.Links = meta.AutostartOrder, meta.AutostartDelay, meta.NetworkMAC, meta.StackLinks
 			}

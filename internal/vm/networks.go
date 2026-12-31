@@ -9,9 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"syscall"
 
+	"dockerhv/internal/atomicfile"
 	"dockerhv/internal/docker"
 )
 
@@ -72,34 +71,23 @@ func readCustomNetworks(path string) ([]Network, error) {
 	return stored, nil
 }
 
-var networksMu sync.Mutex
-
 // UpdateNetworks runs fn on the networks and saves what it returns, under
 // a lock shared with every other change to networks.json (this process and,
 // through flock, another app using the same config). A file that does not
 // parse stops the change instead of being read as empty, which would save
 // a list without every other custom network.
 func UpdateNetworks(path string, fn func([]Network) ([]Network, error)) error {
-	networksMu.Lock()
-	defer networksMu.Unlock()
-	lock, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening lock for %s: %w", path, err)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking %s: %w", path, err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	stored, err := readCustomNetworks(path)
-	if err != nil {
-		return err
-	}
-	nets, err := fn(withBuiltins(stored))
-	if err != nil {
-		return err
-	}
-	return SaveNetworks(path, nets)
+	return atomicfile.Locked(path, func() error {
+		stored, err := readCustomNetworks(path)
+		if err != nil {
+			return err
+		}
+		nets, err := fn(withBuiltins(stored))
+		if err != nil {
+			return err
+		}
+		return SaveNetworks(path, nets)
+	})
 }
 
 func withBuiltins(stored []Network) []Network {
@@ -130,27 +118,7 @@ func SaveNetworks(path string, nets []Network) error {
 	if err != nil {
 		return err
 	}
-	// A new file renamed into place: a reader never sees it half written.
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("writing %s: %w", tmp, err)
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("writing %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("replacing %s: %w", path, err)
-	}
-	return nil
+	return atomicfile.Write(path, data, 0o644)
 }
 
 // detectLANInterface returns the host's primary wired network interface
@@ -178,12 +146,18 @@ func detectLANInterface() string {
 	sc.Scan() // header line
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) < 2 {
+		if len(fields) < 8 {
 			continue
 		}
-		if fields[1] == "00000000" { // default route (0.0.0.0/0)
-			iface = fields[0]
-			break
+		// The default route; a VPN's 0.0.0.0/1 has another mask.
+		if fields[1] == "00000000" && fields[7] == "00000000" {
+			if docker.IsEthernet(fields[0]) {
+				iface = fields[0]
+				break
+			}
+			if iface == "" { // a VPN's; the network card's may follow
+				iface = fields[0]
+			}
 		}
 	}
 	if iface == "" {

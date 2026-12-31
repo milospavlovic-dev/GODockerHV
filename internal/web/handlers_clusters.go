@@ -27,6 +27,8 @@ type clusterJob struct {
 	Step    string   `json:"step"`
 	Error   string   `json:"error,omitempty"`
 	Log     []string `json:"log"`
+
+	before *clusterJob // what a refused job gives back (see cancel)
 }
 
 type clusterJobs struct {
@@ -40,11 +42,27 @@ func (j *clusterJobs) begin(name string) bool {
 	if j.m == nil {
 		j.m = map[string]*clusterJob{}
 	}
-	if cur := j.m[name]; cur != nil && cur.Running {
+	cur := j.m[name]
+	if cur != nil && cur.Running {
 		return false
 	}
-	j.m[name] = &clusterJob{Running: true}
+	if cur != nil {
+		cur.before = nil
+	}
+	j.m[name] = &clusterJob{Running: true, before: cur}
 	return true
+}
+
+// cancel ends a job that was refused before it did anything: the outcome
+// of the one before it shows again.
+func (j *clusterJobs) cancel(name string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if cur := j.m[name]; cur != nil && cur.before != nil {
+		j.m[name] = cur.before
+	} else {
+		delete(j.m, name)
+	}
 }
 
 func (j *clusterJobs) step(name, step string) {
@@ -264,6 +282,7 @@ type clusterPlan struct {
 	prefixes  []int
 	remoteExe []string
 	oneHost   *vm.Node
+	apiHost   string // the name the user's browser reached this app by
 }
 
 func (s *Server) handleCreateCluster(w http.ResponseWriter, r *http.Request) {
@@ -290,12 +309,20 @@ func (s *Server) handleCreateCluster(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cluster "+plan.c.Name+" is being made already", http.StatusConflict)
 		return
 	}
+	// Another one may have been made while this one was planned.
+	if _, err := k8s.Load(s.configPath, plan.c.Name); err == nil {
+		s.clusterJobs.cancel(plan.c.Name)
+		http.Error(w, "a cluster named "+plan.c.Name+" exists already", http.StatusConflict)
+		return
+	}
 	if err := k8s.Save(s.configPath, plan.c); err != nil {
 		s.clusterJobs.end(plan.c.Name, err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	finished := s.working()
 	go func() {
+		defer finished()
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
 		defer cancel()
 		s.clusterJobs.end(plan.c.Name, s.buildCluster(ctx, plan))
@@ -366,7 +393,11 @@ func (s *Server) planCluster(r *http.Request, name, image, version, user, sshKey
 
 	var subnet int
 	if !localIP {
-		subnet, err = s.freeClusterSubnet()
+		node, err := s.resolveNode(specs[0].Host)
+		if err != nil {
+			return bad("%v", err)
+		}
+		subnet, err = s.freeClusterSubnet(r.Context(), node)
 		if err != nil {
 			return nil, http.StatusConflict, err
 		}
@@ -423,6 +454,9 @@ func (s *Server) planCluster(r *http.Request, name, image, version, user, sshKey
 	if plan.oneHost != nil && !plan.oneHost.IsLocal() {
 		c.APIHost = sshHostName(plan.oneHost.SSHHost)
 	}
+	if s.auth != nil {
+		plan.apiHost = requestHost(r)
+	}
 	plan.c = c
 	return plan, 0, nil
 }
@@ -463,11 +497,35 @@ func (s *Server) checkClusterNodeHost(ctx context.Context, node vm.Node, img vm.
 	return cli, 0, nil
 }
 
-// freeClusterSubnet picks the third octet of a 10.77.x.0/24 no other
-// cluster of this app uses.
-func (s *Server) freeClusterSubnet() (int, error) {
+// freeClusterSubnet picks the third octet of a 10.77.x.0/24 that no other
+// cluster of this app uses, nor one that node's own GODockerHV made: their
+// nodes would share a segment.
+func (s *Server) freeClusterSubnet(ctx context.Context, node vm.Node) (int, error) {
+	list, err := k8s.List(s.configPath)
+	if err != nil {
+		return 0, err
+	}
+	nets, err := s.nodeNetworks(ctx, node)
+	if err != nil {
+		return 0, err
+	}
+	if !node.IsLocal() {
+		remote, err := k8s.ListRemote(ctx, node.SSHHost, node.Password)
+		if err != nil {
+			return 0, fmt.Errorf("reading the clusters of %s: %w", node.Name, err)
+		}
+		list = append(list, remote...)
+	}
+	return freeSubnet(list, nets)
+}
+
+func freeSubnet(list []*k8s.Cluster, nets []vm.Network) (int, error) {
 	used := map[string]bool{}
-	list, _ := k8s.List(s.configPath)
+	for _, n := range nets {
+		if octet, ok := strings.CutPrefix(strings.TrimSuffix(n.McastAddr, ".1"), "239.77."); ok {
+			used[octet] = true
+		}
+	}
 	for _, c := range list {
 		for _, n := range c.Nodes {
 			if parts := strings.Split(n.Address, "."); len(parts) == 4 && parts[0] == "10" && parts[1] == "77" {
@@ -544,7 +602,7 @@ func (s *Server) buildCluster(ctx context.Context, p *clusterPlan) error {
 		if err != nil {
 			return err
 		}
-		if _, err := vm.Create(ctx, cli, node, networks, req); err != nil {
+		if _, err := s.createVM(ctx, node, cli, networks, req, true); err != nil {
 			return fmt.Errorf("creating %s: %w", n.VM, err)
 		}
 		if c.Network == vm.LocalIPNetworkName {
@@ -608,10 +666,10 @@ func (s *Server) clusterNodeRequest(ctx context.Context, cli *client.Client, nod
 	}
 	var err error
 	for _, port := range []struct {
-		dst        *uint16
-		guest, low uint16
-	}{{&req.PortVNC, 8006, 8007}, {&req.PortVNCRaw, 5900, 5901}, {&req.PortRDP, 3389, 3390}, {&req.PortSSH, 22, 2223}} {
-		if *port.dst, err = vm.SuggestPort(ctx, cli, port.guest, port.low); err != nil {
+		dst *uint16
+		low uint16
+	}{{&req.PortVNC, 8007}, {&req.PortVNCRaw, 5901}, {&req.PortRDP, 3390}, {&req.PortSSH, 2223}} {
+		if *port.dst, err = vm.SuggestPort(ctx, cli, node, port.low); err != nil {
 			return req, err
 		}
 	}
@@ -623,7 +681,7 @@ func (s *Server) clusterNodeRequest(ctx context.Context, cli *client.Client, nod
 		iface = "net1"
 		req.CloudAddress = fmt.Sprintf("%s/%d", n.Address, c.Prefix)
 		if n.Role == k8s.RoleServer {
-			if req.PortK8sAPI, err = s.freeAPIPort(ctx, cli, node); err != nil {
+			if req.PortK8sAPI, err = vm.SuggestPort(ctx, cli, node, 16443); err != nil {
 				return req, err
 			}
 			c.APIPort = req.PortK8sAPI
@@ -633,6 +691,9 @@ func (s *Server) clusterNodeRequest(ctx context.Context, cli *client.Client, nod
 				req.K8sAPIHostIP = "0.0.0.0"
 			}
 			sans = s.apiNames(node)
+			if k8s.ValidCertName(p.apiHost) && !slices.Contains(sans, p.apiHost) {
+				sans = append(sans, p.apiHost)
+			}
 		}
 	}
 	n.SSHPort = req.PortSSH
@@ -646,39 +707,6 @@ func (s *Server) clusterNodeRequest(ctx context.Context, cli *client.Client, nod
 		HostKeyPriv: n.HostKeyPriv, HostKeyPub: n.HostKeyPub,
 	}
 	return req, nil
-}
-
-// freeAPIPort picks a host port for a server's 6443, above every port the
-// clusters of this app use and not bound on this machine.
-func (s *Server) freeAPIPort(ctx context.Context, cli *client.Client, node vm.Node) (uint16, error) {
-	used := map[uint16]bool{}
-	list, _ := k8s.List(s.configPath)
-	for _, c := range list {
-		used[c.APIPort] = true
-	}
-	vms, err := docker.ListVMs(ctx, cli)
-	if err != nil {
-		return 0, err
-	}
-	for _, v := range vms {
-		for _, p := range []uint16{v.VNCPort, v.VNCRawPort, v.RDPPort, v.SSHPort} {
-			used[p] = true
-		}
-	}
-	for p := uint16(16443); p < 17443; p++ {
-		if used[p] {
-			continue
-		}
-		if node.IsLocal() {
-			ln, err := net.Listen("tcp", ":"+strconv.Itoa(int(p)))
-			if err != nil {
-				continue
-			}
-			ln.Close()
-		}
-		return p, nil
-	}
-	return 0, fmt.Errorf("no free port for the k8s API between 16443 and 17442")
 }
 
 // ensureClusterNetwork adds the cluster's own custom network (a multicast
@@ -734,6 +762,14 @@ func (s *Server) runOnNodeFor(ctx context.Context, c *k8s.Cluster, n k8s.Node, c
 
 // handleClusterKubeconfig downloads a cluster's kubeconfig, pointed at an
 // address the user can reach. It gives full control of the cluster.
+// requestHost is the name or address the browser asked for, no port.
+func requestHost(r *http.Request) string {
+	if h, _, err := net.SplitHostPort(r.Host); err == nil {
+		return h
+	}
+	return r.Host
+}
+
 func (s *Server) handleClusterKubeconfig(w http.ResponseWriter, r *http.Request) {
 	e, err := s.findCluster(r.Context(), r.PathValue("name"), r.URL.Query().Get("owner"))
 	if err != nil {
@@ -754,11 +790,7 @@ func (s *Server) handleClusterKubeconfig(w http.ResponseWriter, r *http.Request)
 		if host == "" {
 			host = "127.0.0.1"
 			if s.auth != nil {
-				if h, _, err := net.SplitHostPort(r.Host); err == nil {
-					host = h
-				} else {
-					host = r.Host
-				}
+				host = requestHost(r)
 			}
 		}
 		server = "https://" + net.JoinHostPort(host, strconv.Itoa(int(c.APIPort)))
@@ -795,6 +827,9 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 		s.clusterJobs.endWith(name, errors.New(msg), "")
 		http.Error(w, msg, http.StatusInternalServerError)
 	}
+	// A closed tab must not leave half a cluster.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Minute)
+	defer cancel()
 	var problems []string
 	for _, n := range c.Nodes {
 		node, err := s.resolveNode(n.Host)
@@ -807,7 +842,7 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 			problems = append(problems, n.VM+": "+err.Error())
 			continue
 		}
-		if err := removeNodeVM(r.Context(), cli, node, c.Name, n.VM); err != nil {
+		if err := removeNodeVM(ctx, cli, node, c.Name, n.VM); err != nil {
 			problems = append(problems, err.Error())
 		}
 	}

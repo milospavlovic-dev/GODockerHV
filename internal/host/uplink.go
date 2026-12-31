@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"time"
 )
 
 // Iface is one IPv4 address of a host network interface.
@@ -85,7 +84,8 @@ func FindUplink(ip, gateway net.IP, ifaces []Iface) (Uplink, error) {
 		if ifaces[i].Addr.Equal(ip) {
 			return Uplink{}, fmt.Errorf("%s is this machine's own address on %s", ip, ifaces[i].Name)
 		}
-		if match == nil && ifaces[i].Net.Contains(ip) {
+		// Networks may overlap: the most specific one wins, as in routing.
+		if ifaces[i].Net.Contains(ip) && (match == nil || prefixLen(ifaces[i]) > prefixLen(*match)) {
 			match = &ifaces[i]
 		}
 	}
@@ -114,17 +114,31 @@ func FindUplink(ip, gateway net.IP, ifaces []Iface) (Uplink, error) {
 	return Uplink{Iface: match.Name, Subnet: match.Net}, nil
 }
 
-// AddressInUse reports whether something on iface's segment answers for ip:
-// one ping, then the neighbour table — an ARP reply counts even when the
-// owner's firewall drops ICMP.
+func prefixLen(f Iface) int {
+	ones, _ := f.Net.Mask.Size()
+	return ones
+}
+
+// addressInUseScript pings $1 on interface $2 and prints its neighbour
+// entry: an ARP reply counts even when the owner's firewall drops ICMP. An
+// entry from before says nothing until the kernel has checked it again
+// (DELAY and PROBE, about 8 s).
+const addressInUseScript = `if ping -c 1 -W 1 -I %[2]s %[1]s >/dev/null 2>&1; then echo "lladdr answered"; exit; fi
+sleep 0.1
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  n=$(ip -4 neigh show %[1]s dev %[2]s)
+  case "$n" in *STALE*|*DELAY*|*PROBE*) sleep 1;; *) break;; esac
+done
+printf '%%s\n' "$n"`
+
+// AddressInUse reports whether something on iface's segment answers for ip.
 func AddressInUse(ip net.IP, iface string) bool {
-	exec.Command("ping", "-c", "1", "-W", "1", "-I", iface, ip.String()).Run()
-	time.Sleep(100 * time.Millisecond)
-	out, err := exec.Command("ip", "-4", "neigh", "show", ip.String(), "dev", iface).Output()
+	script, err := RemoteAddressInUseScript(ip, iface)
 	if err != nil {
 		return false
 	}
-	return neighHasLLAddr(out)
+	out, err := exec.Command("sh", "-c", script).Output()
+	return err == nil && NeighInUse(string(out))
 }
 
 var ifaceNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,15}$`)
@@ -137,7 +151,7 @@ func RemoteAddressInUseScript(ip net.IP, iface string) (string, error) {
 	if ip.To4() == nil || !ifaceNameRe.MatchString(iface) {
 		return "", fmt.Errorf("unexpected address %s or interface %q", ip, iface)
 	}
-	return fmt.Sprintf("ping -c 1 -W 1 -I %[2]s %[1]s >/dev/null 2>&1; sleep 0.1; ip -4 neigh show %[1]s dev %[2]s", ip.To4(), iface), nil
+	return fmt.Sprintf(addressInUseScript, ip.To4(), iface), nil
 }
 
 // NeighInUse reads the output of RemoteAddressInUseScript.

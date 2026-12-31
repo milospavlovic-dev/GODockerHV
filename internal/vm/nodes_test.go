@@ -141,3 +141,25 @@ func TestParseInstallRejectsOddPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestDamagedSettingsStopAChange(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	damaged := []byte(`[{"name":"lab","ssh_ho`)
+	for _, path := range []string{configPath, NodesPath(configPath)} {
+		if err := os.WriteFile(path, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(nodes []Node) ([]Node, error) { return append(nodes, Node{Name: "new"}), nil }
+	if err := UpdateNodes(configPath, add); err == nil {
+		t.Errorf("a damaged nodes.json was changed")
+	}
+	if err := SetBackupSchedule(configPath, "", LocalNodeName, nil); err == nil {
+		t.Errorf("a damaged config.json was changed")
+	}
+	for _, path := range []string{configPath, NodesPath(configPath)} {
+		if got, _ := os.ReadFile(path); string(got) != string(damaged) {
+			t.Errorf("%s was overwritten: %s", path, got)
+		}
+	}
+}

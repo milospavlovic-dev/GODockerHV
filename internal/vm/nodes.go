@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"dockerhv/internal/atomicfile"
 	"dockerhv/internal/docker"
 )
 
@@ -113,13 +115,37 @@ func SaveNodes(configPath string, nodes []Node) error {
 	if err != nil {
 		return err
 	}
+	return atomicfile.Write(NodesPath(configPath), data, 0o600)
+}
+
+// UpdateNodes changes the remote hosts of nodes.json. Like UpdateConfig it
+// refuses a file that does not parse, which would lose the other hosts.
+func UpdateNodes(configPath string, fn func([]Node) ([]Node, error)) error {
 	path := NodesPath(configPath)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return err
-	}
-	// WriteFile keeps an existing file's mode, so a nodes.json written as
-	// 0644 by an older version stays world-readable without this.
-	return os.Chmod(path, 0o600)
+	return atomicfile.Locked(path, func() error {
+		var nodes []Node
+		if err := readStrict(path, &nodes); err != nil {
+			return err
+		}
+		nodes, err := fn(nodes)
+		if err != nil {
+			return err
+		}
+		return SaveNodes(configPath, nodes)
+	})
+}
+
+// UpdateNode changes one remote host in nodes.json.
+func UpdateNode(configPath, name string, fn func(*Node)) error {
+	return UpdateNodes(configPath, func(nodes []Node) ([]Node, error) {
+		for i := range nodes {
+			if nodes[i].Name == name {
+				fn(&nodes[i])
+				return nodes, nil
+			}
+		}
+		return nil, fmt.Errorf("host %q not found", name)
+	})
 }
 
 // discoverInstallCmd prints the folder of a GODockerHV already installed on

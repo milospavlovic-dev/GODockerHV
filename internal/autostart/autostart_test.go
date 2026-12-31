@@ -1,6 +1,7 @@
 package autostart
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -50,5 +51,28 @@ func TestStateRoundTrips(t *testing.T) {
 	got := loadState(path)
 	if len(got) != 2 || !got["DEB01"] || !got["WIN1101"] {
 		t.Errorf("loadState = %v, want DEB01 and WIN1101", got)
+	}
+}
+
+func TestUnreadVMsThatRanStayInTheRecord(t *testing.T) {
+	err := errors.New("not mounted")
+	was := map[string]bool{"db": true, "web": true}
+	got := unread([]VM{{Name: "db", Unread: err}, {Name: "web"}, {Name: "off", Unread: err}}, was)
+	if len(got) != 1 || got[0].Name != "db" {
+		t.Errorf("unread = %v, want db", got)
+	}
+}
+
+func TestAVMSeenRunningIsNoLongerPending(t *testing.T) {
+	pending := map[string]bool{"db": true, "web": true}
+	running := map[string]bool{"web": true}
+	keepPending(running, pending)
+	if !running["db"] || !running["web"] {
+		t.Errorf("record = %v, want both", running)
+	}
+	later := map[string]bool{} // web was stopped by hand
+	keepPending(later, pending)
+	if later["web"] || !later["db"] {
+		t.Errorf("record = %v, want only db", later)
 	}
 }

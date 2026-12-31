@@ -4,7 +4,7 @@
 // every host; the identity (MAC, IP addresses, UUID) never changes. Runs
 // as a background job under the new name, polled while the dialog is open.
 import { askConfirm } from "./notice.js";
-import { callAPI, callAPIJSON } from "../api.js";
+import { callAPI, callAPIJSON, POLL } from "../api.js";
 import { escapeHtml } from "../format.js";
 import { poll } from "../host-sections.js";
 import { formatBytes, formatTime } from "./backups.js";
@@ -37,7 +37,9 @@ let state = null;
 let dir = ""; // the folder listed; "" is the host's backup folder
 let picked = null;
 let jobName = null;
+let jobNode = ""; // the host it runs on, whichever one the dialog shows now
 let pollTimer = null;
+let loads = 0;
 
 function existingNamed(name) {
   return state ? state.existing.filter((e) => e.name === name) : [];
@@ -120,13 +122,18 @@ function running() {
 async function load() {
   errorEl.textContent = "";
   folderLineEl.textContent = "Loading…";
+  const mine = ++loads;
+  let answer;
   try {
-    state = await callAPIJSON(`/api/restore?node=${encodeURIComponent(node.name)}&dir=${encodeURIComponent(dir)}`);
+    answer = await callAPIJSON(`/api/restore?node=${encodeURIComponent(node.name)}&dir=${encodeURIComponent(dir)}`);
   } catch (err) {
+    if (mine !== loads) return;
     folderLineEl.textContent = "";
     errorEl.textContent = `Failed to load: ${err.message}`;
     return;
   }
+  if (mine !== loads) return; // another host or folder was asked for meanwhile
+  state = answer;
   if (!dirInput.value) dirInput.value = state.folder;
   folderLineEl.textContent = state.folder
     ? state.folder === state.backup_folder
@@ -160,11 +167,12 @@ async function restore() {
   const where = originals.length ? `\n\n${b.vm} stays on ${originals.map((o) => o.node).join(", ")}${stopInput.checked ? ", shut down, without autostart" : ""}; it is never deleted.` : "";
   if (!(await askConfirm(`Restore ${b.vm} (${formatTime(b.created)}${b.host ? `, from ${b.host}` : ""}) on ${node.name} as ${as}?${where}`, { title: "Restore to host", ok: "Restore" }))) return;
   goBtn.disabled = true;
+  const target = node.name;
   try {
     await callAPI("/api/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ node: node.name, dir: state.folder, path: b.dir, backup: b.name, as, stop_original: originals.length > 0 && stopInput.checked }),
+      body: JSON.stringify({ node: target, dir: state.folder, path: b.dir, backup: b.name, as, stop_original: originals.length > 0 && stopInput.checked }),
     });
   } catch (err) {
     jobEl.className = "failed";
@@ -173,8 +181,10 @@ async function restore() {
     return;
   }
   jobName = as;
+  jobNode = target;
   jobEl.className = "";
   jobEl.textContent = `Restoring ${as}…`;
+  if (node.name === target) renderList(); // Delete waits for the restore
   watchJob();
 }
 
@@ -183,7 +193,7 @@ async function watchJob() {
   if (!jobName || !dialog.open) return;
   let job;
   try {
-    job = await callAPIJSON(`/api/restore/job?name=${encodeURIComponent(jobName)}`);
+    job = await callAPIJSON(`/api/restore/job?name=${encodeURIComponent(jobName)}&node=${encodeURIComponent(jobNode)}`, POLL);
   } catch (_) {
     pollTimer = setTimeout(watchJob, POLL_MS);
     return;
@@ -193,13 +203,17 @@ async function watchJob() {
     pollTimer = setTimeout(watchJob, POLL_MS);
     return;
   }
-  if (job && job.error) {
+  if (!job) {
+    // GODockerHV was started again meanwhile: it no longer knows.
+    jobEl.className = "failed";
+    jobEl.textContent = `How the restore of ${jobName} on ${jobNode} ended is not known: GODockerHV was restarted. Look at the VM, and at its folder under Recover.`;
+  } else if (job.error) {
     jobEl.className = "failed";
     jobEl.textContent = `Restore of ${jobName} failed: ${job.error}`;
   } else {
     jobEl.className = "";
-    const notes = job && job.notes ? job.notes : [];
-    jobEl.innerHTML = `${escapeHtml(jobName)} is restored on ${escapeHtml(node.name)}, stopped.` +
+    const notes = job.notes || [];
+    jobEl.innerHTML = `${escapeHtml(jobName)} is restored on ${escapeHtml(jobNode)}, stopped.` +
       (notes.length ? `<ul>${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : "");
   }
   jobName = null;
@@ -216,6 +230,7 @@ export function openRestoreDialog(n) {
   nodeNameEl.textContent = n.name;
   dir = "";
   dirInput.value = "";
+  state = null;
   bodyEl.innerHTML = "";
   dialog.showModal();
   load();

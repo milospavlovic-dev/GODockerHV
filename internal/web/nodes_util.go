@@ -2,7 +2,10 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 
 	"github.com/docker/docker/client"
 
@@ -34,16 +37,26 @@ func (s *Server) localNode() (vm.Node, *client.Client, error) {
 	return node, cli, err
 }
 
-// resolveVMNode finds which configured node has a container named name, by
-// asking each node's own Docker daemon — the local node first (the
-// overwhelmingly common case, and the only one that never costs a network
-// round trip), then any remote nodes in configured order. Every per-VM
-// handler (start/stop/modify/delete/snapshots/...) uses this instead of
-// always assuming the local node's client, so none of the existing
-// /api/vms/{name}/... routes ever had to change shape to say which node a
-// VM is on — the answer comes from asking, not from the URL.
-func (s *Server) resolveVMNode(ctx context.Context, name string) (vm.Node, *client.Client, error) {
+// resolveVMNode finds the host a per-VM request is about: the one it names
+// (?node=, or {node} in the console's path), which the dashboard always
+// sends. Without it every host is asked, and a name that more than one of
+// them has is refused: hosts run by their own GODockerHV can have VMs of
+// the same name, and a Delete must never fall on the other one.
+func (s *Server) resolveVMNode(r *http.Request, name string) (vm.Node, *client.Client, error) {
 	nodes := vm.LoadNodes(s.configPath, s.vmsDir)
+	want := r.PathValue("node")
+	if want == "" {
+		want = r.URL.Query().Get("node")
+	}
+	if want != "" {
+		i := slices.IndexFunc(nodes, func(n vm.Node) bool { return n.Name == want })
+		if i < 0 {
+			return vm.Node{}, nil, fmt.Errorf("node %q not found", want)
+		}
+		nodes = nodes[i : i+1]
+	}
+	var found []vm.Node
+	var foundCli *client.Client
 	var unreachable []string
 	for _, n := range nodes {
 		cli, err := s.clients.Get(n.Name, n.SSHHost, n.Password)
@@ -51,20 +64,27 @@ func (s *Server) resolveVMNode(ctx context.Context, name string) (vm.Node, *clie
 			unreachable = append(unreachable, n.Name)
 			continue
 		}
-		if _, err := docker.GetVM(ctx, cli, name); err == nil {
-			return n, cli, nil
+		if _, err := docker.GetVM(r.Context(), cli, name); err == nil {
+			found = append(found, n)
+			foundCli = cli
 		}
 	}
-	if len(unreachable) > 0 {
+	switch {
+	case len(found) == 1:
+		return found[0], foundCli, nil
+	case len(found) > 1:
+		return vm.Node{}, nil, fmt.Errorf("both %s and %s have a VM named %q: say which one with ?node=", found[0].Name, found[1].Name, name)
+	case len(unreachable) > 0:
 		return vm.Node{}, nil, fmt.Errorf("VM %q not found on any reachable node (unreachable: %v)", name, unreachable)
+	case want != "":
+		return vm.Node{}, nil, fmt.Errorf("VM %q not found on %s", name, want)
 	}
 	return vm.Node{}, nil, fmt.Errorf("VM %q not found on any configured node", name)
 }
 
 // nameInUse says why name can't be given to a new VM on node, or "" if it
-// can. Per-VM actions find a VM by name alone (resolveVMNode takes the
-// first host that has it), so a name must be free on every host that
-// answers, not only on node. With leftovers, a VM or disk folder left on
+// can. A name must be free on every host that answers, not only on node:
+// two VMs of one name are easy to mix up. With leftovers, a VM or disk folder left on
 // node by an earlier VM also counts: start.sh would boot its old disk.
 func (s *Server) nameInUse(ctx context.Context, node vm.Node, cli *client.Client, name string, leftovers bool) (string, error) {
 	taken, err := vm.NameTaken(ctx, cli, name)
@@ -99,4 +119,26 @@ func (s *Server) nameInUse(ctx context.Context, node vm.Node, cli *client.Client
 		}
 	}
 	return "", nil
+}
+
+// createVM makes a new VM while holding its name: of two requests for one
+// name, the second must not touch the files of the first. leftovers is as
+// for nameInUse.
+func (s *Server) createVM(ctx context.Context, node vm.Node, cli *client.Client, networks []vm.Network, req vm.CreateRequest, leftovers bool) (int, error) {
+	unlock, err := s.holdVM(ctx, node, cli, req.Name, "setup")
+	if err != nil {
+		return http.StatusConflict, err
+	}
+	defer unlock()
+	why, err := s.nameInUse(ctx, node, cli, req.Name, leftovers)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if why != "" {
+		return http.StatusConflict, errors.New(why)
+	}
+	if _, err := vm.Create(ctx, cli, node, networks, req); err != nil {
+		return http.StatusInternalServerError, err
+	}
+	return 0, nil
 }

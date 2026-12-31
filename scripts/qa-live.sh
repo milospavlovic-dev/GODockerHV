@@ -25,12 +25,12 @@ api() {
   OUT=$(cat "$tmp"); rm -f "$tmp"
 }
 expect() { local want=$1 d=$2; shift 2; api "$@"; [[ "$CODE" == $want ]] && ok "$d ($CODE)" || bad "$d: got $CODE, want $want: ${OUT:0:200}"; }
-js() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
+js() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)" 2>/dev/null || echo "(unreadable)"; }
 state() { local st; st=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | head -1); echo "${st:-gone}"; }
 waitjob() { # waitjob VM: until the VM's backup/restore job is no longer running
   for _ in $(seq 1 120); do
     api GET "/api/vms/$1/backups"
-    [[ $(echo "$OUT" | js 'd["job"]["running"]') == True ]] || return 0
+    [[ $(echo "$OUT" | js 'd["job"]["running"]') == False ]] && return 0
     sleep 2
   done; return 1
 }
@@ -57,14 +57,23 @@ restore_helpers() {
 }
 cleanup_vms() {
   for v in $(docker ps -a --format '{{.Names}}' | grep -E '^(godockerhv-lock-)?QALIVE'); do docker rm -f "$v" >/dev/null; done
+  for v in 1 2 3 4 5; do docker ps -aq --filter "label=godockerhv.job.vm=QALIVE0$v" | xargs -r docker rm -f >/dev/null; done
   docker run --rm -v "$W:/w" debian13-hypervisor sh -c 'rm -rf /w/disks/* /w/disks/.godockerhv-* /w/backup/* /w/vms/*' 2>/dev/null
 }
 
 docker inspect debian13-hypervisor >/dev/null 2>&1 || { echo "no debian13-hypervisor image"; exit 1; }
+# The folder is emptied as root below: only one this script made.
+if [ -n "$(ls -A "$W" 2>/dev/null)" ] && [ ! -e "$W/.qa-live" ]; then
+  echo "$W is not empty and not a folder of this script; give it an empty one"; exit 1
+fi
 mkdir -p "$W"/{vms,disks,iso,backup}
 cp "$BIN" "$W/dockerhv.new" && mv -f "$W/dockerhv.new" "$W/dockerhv"
 printf '{"disks_root":"%s/disks","iso_repo":"%s/iso","backup_dir":"%s/backup"}\n' "$W" "$W" "$W" > "$W/config.json"
+touch "$W/.qa-live"
 cleanup_vms
+finish() { trap - EXIT INT TERM; stop_app; cleanup_vms; restore_helpers; }
+trap finish EXIT
+trap 'exit 130' INT TERM
 start_app
 
 for s in $SCEN; do case $s in
@@ -91,14 +100,14 @@ lifecycle)
   expect 202 "backup" POST /api/vms/QALIVE01/backups '{}'
   waitjob QALIVE01; api GET /api/vms/QALIVE01/backups
   check "backup job ok" test "$(echo "$OUT" | js 'd["job"].get("error","")')" = ""
-  B=$(echo "$OUT" | js 'd["backups"][0]["name"]'); check "one backup listed ($B)" test -n "$B"
+  B=$(echo "$OUT" | js 'd["backups"][0]["name"]'); check "one backup listed ($B)" test "${B#QALIVE01_}" != "$B"
   docker run --rm -v "$W:/w" debian13-hypervisor sh -c 'echo x > /w/disks/QALIVE01/qa-marker'
   expect 202 "restore in place" POST "/api/vms/QALIVE01/backups/$B/restore" '{}'
   waitjob QALIVE01; api GET /api/vms/QALIVE01/backups
   check "restore job ok" test "$(echo "$OUT" | js 'd["job"].get("error","")')" = ""
   check "file added after backup is gone" test ! -e "$W/disks/QALIVE01/qa-marker" -a "$(docker run --rm -v "$W:/w" debian13-hypervisor sh -c 'ls /w/disks/QALIVE01/qa-marker 2>/dev/null')" = ""
   uuid1=$(docker run --rm -v "$W:/w" debian13-hypervisor cat /w/disks/QALIVE01/vm.json | js 'd["uuid"]')
-  check "identity (UUID) unchanged after restore" test "$uuid0" = "$uuid1" -a -n "$uuid1"
+  check "identity (UUID) unchanged after restore" test "$uuid0" = "$uuid1" -a "${uuid1//[^-]/}" = ----
   api GET /api/vms/QALIVE01/snapshots; check "snapshot survived restore" grep -q s1 <<<"$OUT"
   expect 202 "restore as QALIVE02" POST /api/restore "{\"node\":\"\",\"dir\":\"\",\"path\":\"$(hostname)/QALIVE01\",\"backup\":\"$B\",\"as\":\"QALIVE02\"}"
   for _ in $(seq 1 60); do api GET '/api/restore/job?name=QALIVE02'; [[ $(echo "$OUT" | js 'd.get("running")') == True ]] || break; sleep 2; done
@@ -160,7 +169,7 @@ interrupt)
   expect 204 "stop" POST '/api/vms/QALIVE03/stop?force=true'
   expect 202 "a new backup works" POST /api/vms/QALIVE03/backups '{}'
   waitjob QALIVE03; api GET /api/vms/QALIVE03/backups
-  B=$(echo "$OUT" | js '[b["name"] for b in d["backups"] if not b.get("incomplete")][0]'); check "complete backup $B" test -n "$B"
+  B=$(echo "$OUT" | js '[b["name"] for b in d["backups"] if not b.get("incomplete")][0]'); check "complete backup $B" test "${B#QALIVE03_}" != "$B"
   for b in $(echo "$OUT" | js '" ".join(b["name"] for b in d["backups"] if b.get("incomplete"))'); do
     expect 204 "delete the never-finished one from the Restore list" DELETE "/api/restore?node=&dir=&path=$(hostname)/QALIVE03&backup=$b"
   done
@@ -277,7 +286,7 @@ PY
       docker run --rm --network host --cap-add NET_ADMIN debian13-hypervisor iptables -S GODOCKERHV-LIP 2>/dev/null | grep -q "$QA_LOCAL_IP" && break
     sleep 1
   done
-  check "netd set up the route and the bridge chain" ip -4 route show table all | grep -q "^$QA_LOCAL_IP .*proto 211"
+  check "netd set up the route and the bridge chain" bash -c "ip -4 route show table all | grep -q '^$QA_LOCAL_IP .*proto 211'"
   (docker run --rm --network host --cap-add NET_RAW -v "$W:/s:ro" debian13-hypervisor python3 -I /s/sniff.py 10 "$up" > "$W/cap.txt" 2>&1 &)
   sleep 3
   docker run --rm --network container:QALIVE05 --cap-add NET_RAW -v "$W:/s:ro" debian13-hypervisor python3 -I /s/inject.py eth0 "$mac" "$(cat /sys/class/net/dhv-routed/address)" \
@@ -301,8 +310,6 @@ beacon)
   ;;
 esac; done
 
-stop_app
-cleanup_vms
-restore_helpers
+finish
 echo "== $pass ok, $fail failed"
 [ $fail -eq 0 ]

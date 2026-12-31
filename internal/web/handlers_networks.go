@@ -159,15 +159,17 @@ func (s *Server) handleSetVMNetwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	node, cli, err := s.resolveVMNode(r.Context(), name)
+	node, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	if err := s.vmBusy(r.Context(), cli, name); err != nil {
+	unlock, err := s.holdVM(r.Context(), node, cli, name, "change")
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	defer unlock()
 
 	req, err := vm.LoadMeta(r.Context(), cli, node, name)
 	if err != nil {
@@ -248,9 +250,20 @@ func (s *Server) prepareLocalIP(ctx context.Context, node vm.Node, cli *client.C
 	return uplink, remoteExe, status, err
 }
 
-// ensureNetdOn starts or refreshes node's netd for Local IP VMs.
+// ensureNetdOn starts or refreshes node's netd for Local IP VMs. remoteExe
+// is the binary of the GODockerHV on a remote node, looked up when "". A
+// closed tab doesn't stop it: the VM is saved already and needs its routes.
 func (s *Server) ensureNetdOn(ctx context.Context, cli *client.Client, node vm.Node, remoteExe string) error {
-	if remoteExe != "" {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	if !node.IsLocal() {
+		if remoteExe == "" {
+			exe, ok := vm.DiscoverBinary(ctx, node.SSHHost, node.Password)
+			if !ok {
+				return fmt.Errorf("'%s' needs GODockerHV installed on %s", vm.LocalIPNetworkName, node.Name)
+			}
+			remoteExe = exe
+		}
 		return docker.EnsureRemoteNetd(ctx, cli, node.SSHHost, node.Password, remoteExe)
 	}
 	exe, err := os.Executable()
@@ -306,7 +319,7 @@ func (s *Server) checkLocalIP(ctx context.Context, node vm.Node, cli *client.Cli
 		if err != nil {
 			return host.Uplink{}, http.StatusInternalServerError, err
 		}
-		sshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		sshCtx, cancel := context.WithTimeout(ctx, 30*time.Second) // the script alone takes up to 12 s
 		out, err := docker.RunSSHCommand(sshCtx, node.SSHHost, node.Password, script)
 		cancel()
 		if err != nil {

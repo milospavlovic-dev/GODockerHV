@@ -18,6 +18,9 @@ func ValidateVersion(v string) error {
 	return nil
 }
 
+// ValidCertName says whether s can be a name in the server's certificate.
+func ValidCertName(s string) bool { return sanRE.MatchString(s) }
+
 // InstallCommand is the shell command cloud-init runs on a node's first
 // boot: k3s's official installer, pinned to the cluster's version. Every
 // value is checked first: the command runs as root in the guest.

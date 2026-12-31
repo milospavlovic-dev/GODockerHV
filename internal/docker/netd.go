@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/client"
@@ -120,24 +121,18 @@ func helperCmd(spec helperSpec) []string {
 }
 
 func ensureHelper(ctx context.Context, cli *client.Client, spec helperSpec, exe, build string, tune func(*container.HostConfig)) error {
-	insp, err := cli.ContainerInspect(ctx, spec.name)
-	switch {
-	case err == nil:
-		if insp.Config.Labels[spec.versionLabel] == build && insp.Config.Labels[spec.binaryLabel] == exe && insp.State.Running &&
-			slices.Equal(insp.Config.Cmd, helperCmd(spec)) {
-			return nil
-		}
-		if err := cli.ContainerRemove(ctx, spec.name, container.RemoveOptions{Force: true}); err != nil {
-			return fmt.Errorf("removing old %s: %w", spec.name, err)
-		}
-	case client.IsErrNotFound(err):
-		if spec.freshVolume {
-			if err := cli.VolumeRemove(ctx, spec.volume, true); err != nil && !client.IsErrNotFound(err) {
-				return fmt.Errorf("clearing volume %s: %w", spec.volume, err)
-			}
-		}
-	default:
+	insp, exists, err := inspectHelper(ctx, cli, spec.name)
+	if err != nil {
 		return err
+	}
+	if exists && insp.Config.Labels[spec.versionLabel] == build && insp.Config.Labels[spec.binaryLabel] == exe && insp.State.Running &&
+		slices.Equal(insp.Config.Cmd, helperCmd(spec)) {
+		return nil
+	}
+	if !exists && spec.freshVolume {
+		if err := cli.VolumeRemove(ctx, spec.volume, true); err != nil && !client.IsErrNotFound(err) {
+			return fmt.Errorf("clearing volume %s: %w", spec.volume, err)
+		}
 	}
 
 	hc := &container.HostConfig{
@@ -149,16 +144,33 @@ func ensureHelper(ctx context.Context, cli *client.Client, spec helperSpec, exe,
 		},
 	}
 	tune(hc)
+	// A caller that goes away must not leave the old helper removed and the
+	// new one not started.
+	ctx = context.WithoutCancel(ctx)
+	// The old one goes only once the new one is made: later starts of the
+	// app replace a helper, but never make one that is missing.
+	newName := spec.name + newHelperSuffix
+	if err := cli.ContainerRemove(ctx, newName, container.RemoveOptions{Force: true}); err != nil && !client.IsErrNotFound(err) {
+		return fmt.Errorf("removing old %s: %w", newName, err)
+	}
 	_, err = cli.ContainerCreate(ctx,
 		&container.Config{
 			Image:  ManagedImage,
 			Cmd:    helperCmd(spec),
 			Labels: map[string]string{spec.versionLabel: build, spec.binaryLabel: exe},
 		},
-		hc, nil, nil, spec.name,
+		hc, nil, nil, newName,
 	)
 	if err != nil {
 		return fmt.Errorf("creating %s: %w", spec.name, err)
+	}
+	if exists {
+		if err := cli.ContainerRemove(ctx, spec.name, container.RemoveOptions{Force: true}); err != nil && !client.IsErrNotFound(err) {
+			return fmt.Errorf("removing old %s: %w", spec.name, err)
+		}
+	}
+	if err := cli.ContainerRename(ctx, newName, spec.name); err != nil {
+		return fmt.Errorf("naming the new %s: %w", spec.name, err)
 	}
 	if err := cli.ContainerStart(ctx, spec.name, container.StartOptions{}); err != nil {
 		return fmt.Errorf("starting %s: %w", spec.name, err)
@@ -166,13 +178,27 @@ func ensureHelper(ctx context.Context, cli *client.Client, spec helperSpec, exe,
 	return nil
 }
 
+const newHelperSuffix = "-new"
+
+// inspectHelper finds a helper, also one whose replacement was cut off
+// between removing the old container and naming the new one.
+func inspectHelper(ctx context.Context, cli *client.Client, name string) (insp types.ContainerJSON, exists bool, err error) {
+	insp, err = cli.ContainerInspect(ctx, name)
+	if client.IsErrNotFound(err) {
+		if err = cli.ContainerRename(ctx, name+newHelperSuffix, name); err == nil {
+			insp, err = cli.ContainerInspect(ctx, name)
+		}
+	}
+	if client.IsErrNotFound(err) {
+		return insp, false, nil
+	}
+	return insp, err == nil, err
+}
+
 // RefreshNetd replaces an existing netd container that runs another build;
 // it never creates one — that happens when the first VM gets "Local IP".
 func RefreshNetd(ctx context.Context, cli *client.Client, exe, version string) error {
-	if _, err := cli.ContainerInspect(ctx, NetdContainerName); err != nil {
-		if client.IsErrNotFound(err) {
-			return nil
-		}
+	if _, exists, err := inspectHelper(ctx, cli, NetdContainerName); !exists {
 		return err
 	}
 	return EnsureNetd(ctx, cli, exe, version)

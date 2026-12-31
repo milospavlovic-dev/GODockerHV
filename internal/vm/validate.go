@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -177,6 +178,9 @@ func ValidateCreateRequest(req CreateRequest) error {
 			return err
 		}
 	}
+	if err := ValidateExtraDiskIndex(req.ExtraDiskIndex, len(req.ExtraDiskSizes)); err != nil {
+		return err
+	}
 	if req.UUID != "" {
 		if err := ValidateUUID(req.UUID); err != nil {
 			return err
@@ -198,6 +202,9 @@ func ValidateCreateRequest(req CreateRequest) error {
 	}
 	if err := ValidateStackPorts(req.StackPorts); err != nil {
 		return err
+	}
+	if req.PortK8sAPI != 0 && slices.Contains(req.StackPorts, 6443) {
+		return fmt.Errorf("port 6443 is the cluster's API, which is already open: remove it from the ports for stacks")
 	}
 	if len(req.StackLinks) > 0 && req.Network == LocalIPNetworkName {
 		return fmt.Errorf("a VM on %q leaves only through its own gateway, so it cannot be on a stack's network", LocalIPNetworkName)

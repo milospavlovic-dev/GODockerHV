@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/client"
 
@@ -64,13 +65,13 @@ func (s *Server) handleSetVMStacks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	node, cli, err := s.resolveVMNode(r.Context(), name)
+	node, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 	ctx := r.Context()
-	if err := s.vmBusy(ctx, cli, name); err != nil {
+	if err := s.vmBusy(ctx, node, cli, name); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -159,13 +160,21 @@ func (s *Server) joinStackVMs(ctx context.Context, node vm.Node, cli *client.Cli
 	return strings.Join(lines, "\n")
 }
 
+// rejoinStackVMs is joinStackVMs after a failed down, which may have failed
+// because ctx ran out.
+func (s *Server) rejoinStackVMs(ctx context.Context, node vm.Node, cli *client.Client, stack string) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	return s.joinStackVMs(ctx, node, cli, stack)
+}
+
 // forgetStackLinks drops a deleted stack from its VMs' saved links. A VM
 // in the middle of a backup or restore keeps its link (a restore would
 // write vm.json back anyway); it only points at a stack that is gone.
 func (s *Server) forgetStackLinks(ctx context.Context, node vm.Node, cli *client.Client, stack string) string {
 	var lines []string
 	for _, v := range s.vmsOnStack(ctx, node, cli, stack) {
-		if err := s.vmBusy(ctx, cli, v.Name); err != nil {
+		if err := s.vmBusy(ctx, node, cli, v.Name); err != nil {
 			lines = append(lines, "VM "+v.Name+" keeps its link to "+stack+": "+err.Error())
 			continue
 		}

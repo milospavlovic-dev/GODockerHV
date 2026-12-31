@@ -65,7 +65,7 @@ func TestApplyInspectDetailsMapsGuestPortsToVMFields(t *testing.T) {
 		"80/tcp":   {},
 	}
 	var vm VM
-	applyInspectDetails(&vm, inspectFixture(container.RestartPolicyUnlessStopped, ports, nil))
+	applyInspectDetails(&vm, inspectFixture(container.RestartPolicyUnlessStopped, ports, nil), true)
 
 	if vm.VNCPort != 8010 || vm.VNCRawPort != 5910 || vm.RDPPort != 3390 || vm.SSHPort != 2222 {
 		t.Errorf("ports vnc/vncraw/rdp/ssh = %d/%d/%d/%d, want 8010/5910/3390/2222",
@@ -86,7 +86,7 @@ func TestApplyInspectDetailsAutostartFollowsRestartPolicy(t *testing.T) {
 	}
 	for policy, want := range cases {
 		var vm VM
-		applyInspectDetails(&vm, inspectFixture(policy, nil, nil))
+		applyInspectDetails(&vm, inspectFixture(policy, nil, nil), true)
 		if vm.Autostart != want {
 			t.Errorf("restart policy %q: Autostart = %v, want %v", policy, vm.Autostart, want)
 		}
@@ -104,7 +104,7 @@ func TestApplyInspectDetailsReadsAllocationAndNetworkFromMounts(t *testing.T) {
 		{Source: diskDir, Destination: "/lin_data"},
 	}
 	vm := VM{Name: "vm1"}
-	applyInspectDetails(&vm, inspectFixture("", nil, mounts))
+	applyInspectDetails(&vm, inspectFixture("", nil, mounts), true)
 
 	if vm.Allocation.Cores != 2 || vm.Allocation.RAMAllocMB != 4096 {
 		t.Errorf("Allocation = %+v, want cores 2 / 4096 MB from vm.json", vm.Allocation)
@@ -116,7 +116,7 @@ func TestApplyInspectDetailsReadsAllocationAndNetworkFromMounts(t *testing.T) {
 
 func TestApplyInspectDetailsToleratesMissingHostConfig(t *testing.T) {
 	vm := VM{Name: "vm1"}
-	applyInspectDetails(&vm, types.ContainerJSON{ContainerJSONBase: &types.ContainerJSONBase{}})
+	applyInspectDetails(&vm, types.ContainerJSON{ContainerJSONBase: &types.ContainerJSONBase{}}, true)
 	if vm.Autostart || vm.VNCPort != 0 {
 		t.Errorf("VM = %+v, want untouched when HostConfig is nil", vm)
 	}

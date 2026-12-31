@@ -1,4 +1,5 @@
 import { callAPIJSON } from "../api.js";
+import { vmAddress } from "../format.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const COL_W = 240;
@@ -41,11 +42,12 @@ function describe(net) {
   return { kind: "unknown", sub: "network no longer defined", reach: "" };
 }
 
-function vmLine(vm, kind) {
+function vmLine(vm, kind, node) {
   if (kind === "localip" && vm.local_ip) return `${vm.local_ip}${vm.local_gw ? ` · gw ${vm.local_gw}` : ""}`;
   if (kind === "lan") return "LAN address from your DHCP";
   const ports = [vm.rdp_port && `RDP ${vm.rdp_port}`, vm.ssh_port && `SSH ${vm.ssh_port}`].filter(Boolean).join(" · ");
-  return ports ? `127.0.0.1 ${ports}` : "ports on 127.0.0.1";
+  const host = vmAddress({}, node).text;
+  return ports ? `${host} ${ports}` : `ports on ${host}`;
 }
 
 function el(tag, attrs, text) {
@@ -106,7 +108,7 @@ function stackLines(st) {
   return lines;
 }
 
-function render(info, nets, vms, stacks) {
+function render(node, info, nets, vms, stacks) {
   const groups = new Map(nets.map((n) => [n.name, { net: n, vms: [] }]));
   for (const vm of vms) {
     const name = vm.network || "Docker";
@@ -169,7 +171,7 @@ function render(info, nets, vms, stacks) {
         vmPos.set(vm.name, { x: x + 14, y: y + VM_H / 2 });
         box(svg, x + 14, y, COL_W - 14, VM_H, "netmap-vm", [
           { text: vm.name, cls: "netmap-title" },
-          { text: vmLine(vm, d.kind), cls: "netmap-dim" },
+          { text: vmLine(vm, d.kind, node), cls: "netmap-dim" },
         ]);
         svg.appendChild(el("circle", { cx: x + COL_W - 12, cy: y + 13, r: 5, class: vm.status === "running" ? "netmap-on" : "netmap-off" }));
       });
@@ -201,32 +203,37 @@ function render(info, nets, vms, stacks) {
 
 openBtn.addEventListener("click", () => openNetmap());
 
+let opened = 0;
+
 // openNetmap draws nodeName's networks, the local machine's by default.
 // A remote host's map shows "Local network" (local node only) and "Local IP"
 // (only where GODockerHV is installed) just when a VM there uses one.
 export async function openNetmap(nodeName) {
   svgHolder.textContent = "Loading…";
   hostEl.textContent = "";
+  const mine = ++opened;
   dialog.showModal();
   try {
-    const [nets, nodes, vms, containers] = await Promise.all([
-      callAPIJSON("/api/networks"),
-      callAPIJSON("/api/nodes"),
+    const nodes = await callAPIJSON("/api/nodes");
+    const node = nodes.find((n) => (nodeName ? n.name === nodeName : !n.ssh_host));
+    if (!node) throw new Error(`host ${nodeName} is not known`);
+    const name = node.name;
+    const [nets, vms, containers] = await Promise.all([
+      callAPIJSON(node.ssh_host ? `/api/networks?node=${encodeURIComponent(name)}` : "/api/networks"),
       callAPIJSON("/api/vms"),
       callAPIJSON("/api/containers"),
     ]);
-    const node = nodes.find((n) => (nodeName ? n.name === nodeName : !n.ssh_host));
-    const name = node ? node.name : nodeName || "";
     const info = await callAPIJSON(`/api/netmap?node=${encodeURIComponent(name)}`);
+    if (mine !== opened) return; // opened for another host meanwhile
     const hostVMs = vms.filter((v) => v.node === name);
-    const shown = node && node.ssh_host
+    const shown = node.ssh_host
       ? nets.filter((n) => (n.name !== "Local network" && n.name !== "Local IP") || hostVMs.some((v) => v.network === n.name))
       : nets;
     hostEl.textContent = info.hostname || name;
     const hostStacks = containers.filter((s) => s.node === name);
-    svgHolder.replaceChildren(render(info, shown, hostVMs, hostStacks));
+    svgHolder.replaceChildren(render(node, info, shown, hostVMs, hostStacks));
   } catch (err) {
-    svgHolder.textContent = `Failed to load: ${err.message}`;
+    if (mine === opened) svgHolder.textContent = `Failed to load: ${err.message}`;
   }
 }
 

@@ -2,8 +2,8 @@ package vm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -27,7 +27,7 @@ var (
 // source and, single-quoted, part of the shell commands that run docker
 // compose on a remote host: no spaces or quotes, no "..", not /.
 func ValidateStacksDir(dir string) error {
-	if !stacksDirRe.MatchString(dir) || strings.Contains(dir, "..") || strings.Contains(dir, "//") {
+	if !stacksDirRe.MatchString(dir) || strings.Contains(dir, "..") || strings.Contains(dir, "//") || path.Clean(dir) == "/" {
 		return fmt.Errorf("stacks folder must be an absolute path of letters, digits and . _ - /, not /")
 	}
 	return nil
@@ -47,18 +47,10 @@ func ValidateStackName(name string) error {
 // config.json, a remote host's in nodes.json.
 func SetStacksFolder(configPath, vmsDir, nodeName, dir string) error {
 	if nodeName == "" || nodeName == LocalNodeName {
-		cfg := rawConfig(configPath)
-		cfg.StacksDir = dir
-		return SaveConfig(configPath, cfg)
+		_, err := UpdateConfig(configPath, func(c *Config) { c.StacksDir = dir })
+		return err
 	}
-	nodes := LoadNodes(configPath, vmsDir)
-	for i := range nodes {
-		if nodes[i].Name == nodeName {
-			nodes[i].StacksDir = dir
-			return SaveNodes(configPath, nodes)
-		}
-	}
-	return fmt.Errorf("host %q not found", nodeName)
+	return UpdateNode(configPath, nodeName, func(n *Node) { n.StacksDir = dir })
 }
 
 // SetRemoteStacksFolder saves dir in the config.json of the GODockerHV
@@ -164,21 +156,13 @@ func writeStackNetConf(vmFS fileOps, req CreateRequest) error {
 // and stack-net.conf; the container's networks are synced by the caller
 // (docker.SyncStackNetworks).
 func SaveStackLinks(ctx context.Context, cli *client.Client, node Node, name string, links []docker.StackLink, ports []int) error {
-	req, err := LoadMeta(ctx, cli, node, name)
+	req, err := updateMeta(ctx, cli, node, name, func(req *CreateRequest) error {
+		req.Name = name
+		req.StackLinks, req.StackPorts = links, ports
+		return ValidateCreateRequest(*req)
+	})
 	if err != nil {
-		return fmt.Errorf("no saved config for %s: %w", name, err)
-	}
-	req.Name = name
-	req.StackLinks, req.StackPorts = links, ports
-	if err := ValidateCreateRequest(req); err != nil {
 		return err
-	}
-	data, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshaling vm.json: %w", err)
-	}
-	if err := newFileOps(ctx, cli, node, node.DisksRoot).WriteFile(name+"/vm.json", data, 0o644); err != nil {
-		return fmt.Errorf("writing vm.json of %s: %w", name, err)
 	}
 	return writeStackNetConf(newFileOps(ctx, cli, node, node.VMsDir), req)
 }

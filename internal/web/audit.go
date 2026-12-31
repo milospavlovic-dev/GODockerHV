@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 	"unicode"
@@ -62,6 +63,7 @@ var auditActions = map[string]string{
 	"POST /api/vms/{name}/backups/{backup}/restore": "Restore backup",
 	"POST /api/restore":                             "Restore to host",
 	"DELETE /api/vms/{name}/backups/{backup}":       "Delete backup",
+	"DELETE /api/restore":                           "Delete backup",
 	"POST /api/backup-folder":                       "Set backup folder",
 	"POST /api/backup-schedule":                     "Set backup schedule",
 	"POST /api/vms/{name}/backup-settings":          "Set VM backup settings",
@@ -166,7 +168,17 @@ func (s *Server) audited(w http.ResponseWriter, r *http.Request, user string, h 
 	if e.Node == "" {
 		e.Node = body.Node
 	}
+	if r.Pattern == "DELETE /api/restore" {
+		q := r.URL.Query()
+		body.Backup, body.Dir, body.Path = q.Get("backup"), q.Get("dir"), q.Get("path")
+	}
 	var detail []string
+	if ip := r.PathValue("ip"); ip != "" {
+		e.Target = ip
+		if body.Name != "" {
+			detail = append(detail, "name "+body.Name)
+		}
+	}
 	if snap := r.PathValue("snap"); snap != "" {
 		detail = append(detail, "snapshot "+snap)
 	}
@@ -175,8 +187,8 @@ func (s *Server) audited(w http.ResponseWriter, r *http.Request, user string, h 
 	}
 	if body.Backup != "" {
 		d := "backup " + body.Backup
-		if body.Dir != "" {
-			d += " in " + body.Dir
+		if dir := path.Join(body.Dir, body.Path); dir != "" {
+			d += " in " + dir
 		}
 		detail = append(detail, d)
 	}

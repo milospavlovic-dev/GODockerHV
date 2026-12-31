@@ -1,3 +1,5 @@
+<img src="icon.svg" width="96" alt="">
+
 # GODockerHV
 
 [![Release](https://img.shields.io/github/v/release/milospavlovic-dev/GODockerHV)](https://github.com/milospavlovic-dev/GODockerHV/releases/latest)

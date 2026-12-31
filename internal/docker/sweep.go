@@ -5,6 +5,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
@@ -32,7 +33,7 @@ func SweepHelpers(ctx context.Context, cli *client.Client) {
 		return
 	}
 	for _, c := range list {
-		if !staleHelper(c.State, time.Unix(c.Created, 0), time.Now()) {
+		if !helperLeftOver(ctx, cli, c) {
 			continue
 		}
 		if err := cli.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true}); err != nil {
@@ -41,10 +42,28 @@ func SweepHelpers(ctx context.Context, cli *client.Client) {
 	}
 }
 
-func staleHelper(state string, created, now time.Time) bool {
+// helperLeftOver says whether nobody waits for a throwaway helper any more.
+// One that ran for hours has only just finished: its end counts, not when it
+// was made.
+func helperLeftOver(ctx context.Context, cli *client.Client, c types.Container) bool {
+	since := time.Unix(c.Created, 0)
+	if !staleHelper(c.State, since, time.Now()) {
+		return false
+	}
+	insp, err := cli.ContainerInspect(ctx, c.ID)
+	if err != nil || insp.State == nil {
+		return false
+	}
+	if end, err := time.Parse(time.RFC3339Nano, insp.State.FinishedAt); err == nil && end.After(since) {
+		since = end
+	}
+	return staleHelper(insp.State.Status, since, time.Now())
+}
+
+func staleHelper(state string, since, now time.Time) bool {
 	switch state {
 	case "created", "exited", "dead":
-		return now.Sub(created) > staleHelperAge
+		return now.Sub(since) > staleHelperAge
 	}
 	return false
 }

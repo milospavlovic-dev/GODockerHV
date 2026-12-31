@@ -5,7 +5,11 @@ package vm
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+
+	"dockerhv/internal/atomicfile"
 )
 
 type Config struct {
@@ -45,14 +49,34 @@ func LoadConfig(path string) Config {
 	return cfg
 }
 
-// rawConfig reads config.json as it is, for a change to one setting that
-// must keep the others even when LoadConfig would blank them.
-func rawConfig(path string) Config {
+// UpdateConfig changes config.json as it is on disk, without what LoadConfig
+// blanks. A file that does not parse stops the change: read as empty, it
+// would be saved with every other setting gone.
+func UpdateConfig(path string, fn func(*Config)) (Config, error) {
 	var cfg Config
-	if data, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(data, &cfg)
+	err := atomicfile.Locked(path, func() error {
+		if err := readStrict(path, &cfg); err != nil {
+			return err
+		}
+		fn(&cfg)
+		return SaveConfig(path, cfg)
+	})
+	return cfg, err
+}
+
+// readStrict reads a JSON file into out; only a missing file is empty.
+func readStrict(path string, out any) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return cfg
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("%s is damaged, nothing was saved: %w", path, err)
+	}
+	return nil
 }
 
 func SaveConfig(path string, cfg Config) error {
@@ -60,5 +84,5 @@ func SaveConfig(path string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return atomicfile.Write(path, data, 0o644)
 }

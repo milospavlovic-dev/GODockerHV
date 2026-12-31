@@ -93,7 +93,7 @@ func Reconcile(ctx context.Context, cli *client.Client, statePath, sharedPath st
 	if err != nil {
 		return err
 	}
-	entries, err := runningEntries(ctx, cli, ifaces)
+	entries, guests, err := runningEntries(ctx, cli, ifaces)
 	if err != nil {
 		return err
 	}
@@ -123,7 +123,7 @@ func Reconcile(ctx context.Context, cli *client.Client, statePath, sharedPath st
 	if err != nil {
 		return err
 	}
-	cmds, err := Plan(entries, docker.RoutedBridgeName, owned)
+	cmds, err := Plan(entries, guests, docker.RoutedBridgeName, owned)
 	if err != nil {
 		return err
 	}
@@ -131,7 +131,7 @@ func Reconcile(ctx context.Context, cli *client.Client, statePath, sharedPath st
 	// The chain first: the DOCKER-USER rule jumping to it fails without it.
 	// Its steps depend on each other (rules are deleted by position), so the
 	// first failure ends them; the next pass plans again from what is there.
-	for _, c := range PlanChain(ChainWanted(entries), owned.Chain, owned.ChainExists) {
+	for _, c := range PlanChain(ChainWanted(entries, guests, docker.RoutedBridgeName), owned.Chain, owned.ChainExists) {
 		if err := run(ctx, c); err != nil {
 			failed = err
 			break
@@ -162,12 +162,13 @@ func run(ctx context.Context, c []string) error {
 	return nil
 }
 
-func runningEntries(ctx context.Context, cli *client.Client, ifaces []host.Iface) ([]Entry, error) {
+// runningEntries lists the running "Local IP" VMs that can be routed;
+// guests says whether any runs at all.
+func runningEntries(ctx context.Context, cli *client.Client, ifaces []host.Iface) (entries []Entry, guests bool, err error) {
 	list, err := cli.ContainerList(ctx, container.ListOptions{Filters: filters.NewArgs(filters.Arg("label", docker.LabelLocalIP))})
 	if err != nil {
-		return nil, fmt.Errorf("listing Local IP containers: %w", err)
+		return nil, false, fmt.Errorf("listing Local IP containers: %w", err)
 	}
-	var entries []Entry
 	taken := map[string]string{}
 	for _, c := range list {
 		name := strings.TrimPrefix(firstOr(c.Names, c.ID), "/")
@@ -189,7 +190,7 @@ func runningEntries(ctx context.Context, cli *client.Client, ifaces []host.Iface
 		taken[ip.String()] = name
 		entries = append(entries, Entry{Name: name, IP: ip, Gateway: gw, Uplink: up})
 	}
-	return entries, nil
+	return entries, len(list) > 0, nil
 }
 
 func readOwned() (Owned, error) {

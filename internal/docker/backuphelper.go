@@ -68,7 +68,13 @@ type BackupStatus struct {
 	Updated time.Time            `json:"updated"` // schedule slots up to here are done (run or missed)
 	Next    time.Time            `json:"next"`    // zero when no schedule is set
 	Current *BackupCurrent       `json:"current,omitempty"`
+	Slot    time.Time            `json:"slot,omitzero"`     // the slot under way
+	Pending []string             `json:"pending,omitempty"` // its VMs still to back up
+	Opening bool                 `json:"opening,omitempty"` // Pending isn't made yet: Docker or a disk isn't there
 	VMs     map[string]BackupRun `json:"vms"`
+	// The VMs with scheduled backups when they were last read; nil from a
+	// helper that didn't keep them.
+	Included []string `json:"included"`
 }
 
 func backupHelperSpec(configPath string) helperSpec {
@@ -118,11 +124,8 @@ func EnsureRemoteBackupHelper(ctx context.Context, cli *client.Client, sshHost, 
 // RefreshBackupHelper replaces an existing backup helper that runs another
 // build, keeping its config.json; it never creates one.
 func RefreshBackupHelper(ctx context.Context, cli *client.Client, exe, version string) error {
-	insp, err := cli.ContainerInspect(ctx, BackupHelperName)
-	if err != nil {
-		if client.IsErrNotFound(err) {
-			return nil
-		}
+	insp, exists, err := inspectHelper(ctx, cli, BackupHelperName)
+	if !exists {
 		return err
 	}
 	cmd := insp.Config.Cmd
@@ -133,9 +136,31 @@ func RefreshBackupHelper(ctx context.Context, cli *client.Client, exe, version s
 }
 
 // RemoveBackupHelper removes the helper once the host has no schedule. Its
-// volume stays, with the last results.
+// volume stays, with the last results. A helper in the middle of a backup
+// is left alone: it alone starts the VM it shut down again, and without a
+// schedule it then does nothing.
 func RemoveBackupHelper(ctx context.Context, cli *client.Client) error {
-	err := cli.ContainerRemove(ctx, BackupHelperName, container.RemoveOptions{Force: true})
+	exists, running, err := BackupHelperRunning(ctx, cli)
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", BackupHelperName, err)
+	}
+	if !exists {
+		return nil
+	}
+	st, ok, err := ReadBackupStatus(ctx, cli)
+	if err != nil {
+		return fmt.Errorf("checking for a running backup: %w", err)
+	}
+	if ok && st.Current != nil {
+		if running {
+			return nil
+		}
+		if err := cli.ContainerStart(ctx, BackupHelperName, container.StartOptions{}); err != nil {
+			return fmt.Errorf("starting %s to finish what it left: %w", BackupHelperName, err)
+		}
+		return nil
+	}
+	err = cli.ContainerRemove(ctx, BackupHelperName, container.RemoveOptions{Force: true})
 	if err != nil && !client.IsErrNotFound(err) {
 		return fmt.Errorf("removing %s: %w", BackupHelperName, err)
 	}

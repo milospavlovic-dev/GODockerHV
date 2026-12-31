@@ -20,7 +20,7 @@ const cloudImagesMount = remoteHelperMount + "/.cloud-images"
 // the file only when the checksum matches. It runs on the host the VM will
 // live on, so a remote host downloads with its own internet.
 const downloadScript = `
-import sys, os, hashlib, urllib.request
+import sys, os, glob, hashlib, socket, time, urllib.request
 url, sums, algo, name, d = sys.argv[1:6]
 os.makedirs(d, exist_ok=True)
 want = None
@@ -31,7 +31,11 @@ for line in urllib.request.urlopen(sums, timeout=60).read().decode().splitlines(
 if not want:
     sys.exit('the checksum list does not name ' + name)
 h = hashlib.new(algo)
-tmp = os.path.join(d, name + '.part')
+for old in glob.glob(os.path.join(glob.escape(d), '*.part')):
+    if time.time() - os.path.getmtime(old) > 86400:
+        os.remove(old)
+# Its own file: another app may be downloading the same image.
+tmp = os.path.join(d, name + '.' + socket.gethostname() + '.part')
 r = urllib.request.urlopen(url, timeout=60)
 total = int(r.headers.get('Content-Length') or 0)
 done = last = 0

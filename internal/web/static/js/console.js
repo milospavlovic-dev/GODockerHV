@@ -4,10 +4,13 @@
 // on screen, in the browser's history and its sync), and the dashboard,
 // now a background tab whose timers the browser slows down, isn't needed.
 import { callAPIJSON } from "./api.js";
+import { vmURL } from "./format.js";
 
 const frame = document.getElementById("console-frame");
-const vm = new URLSearchParams(location.search).get("vm") || "";
-const base = `vm/${encodeURIComponent(vm)}/console/`;
+const query = new URLSearchParams(location.search);
+const vm = query.get("vm") || "";
+const node = query.get("node") || "";
+const base = `${node ? `node/${encodeURIComponent(node)}/` : ""}vm/${encodeURIComponent(vm)}/console/`;
 
 const GIVE_UP_MS = 30000;
 const UNHIDE_MS = 3000; // after answering: shows the prompt again if refused
@@ -16,7 +19,7 @@ document.title = `${vm} — console`;
 frame.src = `/${base}vnc.html?autoconnect=true&path=${encodeURIComponent(base + "websockify")}`;
 
 let password;
-callAPIJSON(`/api/vms/${encodeURIComponent(vm)}/vnc-password`)
+callAPIJSON(vmURL({ name: vm, node }, "/vnc-password"))
   .then((r) => (password = r.password || ""))
   .catch(() => (password = ""));
 

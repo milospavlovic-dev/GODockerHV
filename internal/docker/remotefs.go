@@ -126,7 +126,7 @@ func RemoteMkdirAll(ctx context.Context, cli *client.Client, rootDir, relPath st
 const chownToRootOwner = `o=$(stat -c %u:%g ` + remoteHelperMount + `) && d="$1" && while [ "$d" != ` + remoteHelperMount + ` ] && [ "$d" != / ]; do chown "$o" "$d" || exit 1; d=$(dirname "$d"); done`
 
 // RemoteWriteFile writes content to relPath inside rootDir on the node cli
-// is connected to, then chmods it to mode. Content travels as a
+// is connected to, with mode; a write that fails leaves the old file. Content travels as a
 // base64-encoded argv element (passed as a positional shell parameter,
 // never interpolated into the script text — same injection-safety
 // reasoning as everywhere else in this app) rather than over container
@@ -139,7 +139,7 @@ func RemoteWriteFile(ctx context.Context, cli *client.Client, rootDir, relPath s
 	target := remoteHelperMount + "/" + relPath
 	modeStr := strconv.FormatUint(uint64(mode), 8)
 	_, err := runHelperArgv(ctx, cli, rootDir,
-		[]string{"sh", "-c", `echo "$1" | base64 -d > "$2" && chmod "$3" "$2" && set -- "$2" && ` + chownToRootOwner, "sh", encoded, target, modeStr})
+		[]string{"sh", "-c", `t="$2.godockerhv-new"; echo "$1" | base64 -d > "$t" && chmod "$3" "$t" && mv "$t" "$2" || { rm -f "$t"; exit 1; }; set -- "$2"; ` + chownToRootOwner, "sh", encoded, target, modeStr})
 	return err
 }
 
@@ -158,17 +158,24 @@ func RemoteReadFile(ctx context.Context, cli *client.Client, rootDir, relPath st
 // every later recreate" checks vm.Create already does locally (UUID, MAC,
 // VNC password).
 func RemoteFileExists(ctx context.Context, cli *client.Client, rootDir, relPath string) (bool, error) {
-	_, err := runHelperArgv(ctx, cli, rootDir, []string{"test", "-e", remoteHelperMount + "/" + relPath})
-	if err == nil {
-		return true, nil
+	out, err := runHelperArgv(ctx, cli, rootDir,
+		[]string{"sh", "-c", `if [ -e "$1" ]; then echo yes; else echo no; fi`, "sh", remoteHelperMount + "/" + relPath})
+	if err != nil {
+		return false, fmt.Errorf("checking for %s: %w", relPath, err)
 	}
-	// "test -e" exiting non-zero (file absent) surfaces as a generic
-	// non-zero-exit error from runHelperArgv, indistinguishable from a real
-	// failure (e.g. the container itself failing to start) — good enough
-	// here since the only two things that can make "test -e" fail are "the
-	// path is absent" and "something is badly wrong with this node", and
-	// the caller treats both the same way: try to create it.
-	return false, nil
+	return parseExists(relPath, out)
+}
+
+// parseExists takes only a clear answer: callers write a file or make a VM
+// where nothing exists, so a failed check must never read as "not there".
+func parseExists(relPath, out string) (bool, error) {
+	switch strings.TrimSpace(out) {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	}
+	return false, fmt.Errorf("checking for %s: unexpected answer %q", relPath, out)
 }
 
 // RemoteRemoveAll removes relPath (a file or a whole directory tree)

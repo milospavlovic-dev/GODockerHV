@@ -50,15 +50,10 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// The wizard only sends the two folders; the backup folder and schedule
-	// are set in the Backups dialog and must survive this save.
-	var current vm.Config
-	if data, err := os.ReadFile(s.configPath); err == nil {
-		json.Unmarshal(data, &current)
-	}
-	cfg.BackupDir, cfg.BackupOnRoot, cfg.BackupSameAsDisks = current.BackupDir, current.BackupOnRoot, current.BackupSameAsDisks
-	cfg.BackupSchedule = current.BackupSchedule
-	if err := vm.SaveConfig(s.configPath, cfg); err != nil {
+	// The wizard only sends the two folders; every other setting has its own
+	// dialog and must survive this save.
+	cfg, err := vm.UpdateConfig(s.configPath, func(c *vm.Config) { c.DisksRoot, c.ISORepo = cfg.DisksRoot, cfg.ISORepo })
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -234,22 +229,22 @@ func (s *Server) handleSuggestPorts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	vnc, err := vm.SuggestPort(r.Context(), cli, 8006, 8007)
+	vnc, err := vm.SuggestPort(r.Context(), cli, node, 8007)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	vncRaw, err := vm.SuggestPort(r.Context(), cli, 5900, 5901)
+	vncRaw, err := vm.SuggestPort(r.Context(), cli, node, 5901)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	rdp, err := vm.SuggestPort(r.Context(), cli, 3389, 3390)
+	rdp, err := vm.SuggestPort(r.Context(), cli, node, 3390)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	ssh, err := vm.SuggestPort(r.Context(), cli, 22, 2223)
+	ssh, err := vm.SuggestPort(r.Context(), cli, node, 2223)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -348,9 +343,9 @@ func (s *Server) handleCreateVM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	name, err := vm.Create(r.Context(), cli, node, networks, body.CreateRequest)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	name := body.Name
+	if status, err := s.createVM(r.Context(), node, cli, networks, body.CreateRequest, true); err != nil {
+		http.Error(w, err.Error(), status)
 		return
 	}
 	if body.Network == vm.LocalIPNetworkName {

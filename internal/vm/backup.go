@@ -65,7 +65,7 @@ func ValidateBackupName(base string) error {
 // ValidateBackupDir checks a backup folder path before it becomes a bind
 // mount source on a host.
 func ValidateBackupDir(dir string) error {
-	if !backupDirRe.MatchString(dir) || strings.Contains(dir, "..") || dir == "/" {
+	if !backupDirRe.MatchString(dir) || strings.Contains(dir, "..") || path.Clean(dir) == "/" {
 		return fmt.Errorf("backup folder must be an absolute path (letters, digits, . _ - / and spaces), not /")
 	}
 	return nil
@@ -77,18 +77,10 @@ func ValidateBackupDir(dir string) error {
 // is noticed later; sameAsDisks keeps the warning about it visible.
 func SetBackupFolder(configPath, vmsDir, nodeName, dir string, onRoot, sameAsDisks bool) error {
 	if nodeName == "" || nodeName == LocalNodeName {
-		cfg := rawConfig(configPath)
-		cfg.BackupDir, cfg.BackupOnRoot, cfg.BackupSameAsDisks = dir, onRoot, sameAsDisks
-		return SaveConfig(configPath, cfg)
+		_, err := UpdateConfig(configPath, func(c *Config) { c.BackupDir, c.BackupOnRoot, c.BackupSameAsDisks = dir, onRoot, sameAsDisks })
+		return err
 	}
-	nodes := LoadNodes(configPath, vmsDir)
-	for i := range nodes {
-		if nodes[i].Name == nodeName {
-			nodes[i].BackupDir, nodes[i].BackupOnRoot, nodes[i].BackupSameAsDisks = dir, onRoot, sameAsDisks
-			return SaveNodes(configPath, nodes)
-		}
-	}
-	return fmt.Errorf("host %q not found", nodeName)
+	return UpdateNode(configPath, nodeName, func(n *Node) { n.BackupDir, n.BackupOnRoot, n.BackupSameAsDisks = dir, onRoot, sameAsDisks })
 }
 
 var ErrNoBackupFolder = errors.New("no backup folder is set for this host")

@@ -6,7 +6,8 @@
 // helpers are listed but have no buttons.
 import { showAlert, ask, askText } from "./dialogs/notice.js";
 import { callAPI, callAPIJSON } from "./api.js";
-import { escapeHtml } from "./format.js";
+import { escapeHtml, isOff } from "./format.js";
+import { steadyRows } from "./steady-rows.js";
 import { ICONS } from "./icons.js";
 import { openContainerLog } from "./dialogs/vm-log.js";
 import { runComposeLog } from "./dialogs/compose-log.js";
@@ -108,12 +109,14 @@ export function createStacksView(node, rootEl) {
 
   // --- Stacks folder ---------------------------------------------------
 
+  let folderKnown = false;
   async function loadFolder() {
     try {
       folder = await callAPIJSON(`/api/stacks-folder${q}`);
     } catch (_) {
       return; // leave the last-known state
     }
+    folderKnown = true;
     renderFolder();
     renderRows(lastStacks);
   }
@@ -257,12 +260,13 @@ export function createStacksView(node, rootEl) {
     const tr = document.createElement("tr");
     tr.classList.add("stack-row");
     const key = `stack:${stack.name}`;
+    tr.dataset.key = key;
     const vms = stackVMs(stack);
     const canOpen = (stack.compose || stack.helper) && stack.containers.length + vms.length > 0;
     const open = expanded.has(key);
     const lone = !stack.compose && !stack.helper ? stack.containers[0] : null;
     const toggle = canOpen
-      ? `<button type="button" class="row-toggle" aria-expanded="${open}" title="${open ? "Hide" : "Show"} its containers">▾</button>`
+      ? `<button type="button" class="row-toggle" data-action="toggle" aria-expanded="${open}" title="${open ? "Hide" : "Show"} its containers">▾</button>`
       : `<span class="row-toggle-spacer"></span>`;
     const anyRunning = stack.containers.some((c) => c.state === "running");
     const vmCount = vms.length ? ` <span class="stack-link" title="On its network: ${escapeHtml(vms.map((v) => v.name).join(", "))}">+ ${vms.length} VM</span>` : "";
@@ -314,10 +318,12 @@ export function createStacksView(node, rootEl) {
     const tr = document.createElement("tr");
     tr.classList.add("container-row");
     const key = `container:${c.name}`;
+    tr.dataset.key = key;
     const running = c.state === "running";
+    const up = !isOff(c.state);
     const actions = stack.helper
       ? ""
-      : `<div class="actions-cell">${startStopButtons({ running, someRunning: running, key, what: "it", adminOnly: true })}${logButton(true)}</div>`;
+      : `<div class="actions-cell">${startStopButtons({ running, someRunning: up, key, what: "it", adminOnly: true })}${logButton(true)}</div>`;
     tr.innerHTML = `
       <td class="name-cell sub-name" title="${escapeHtml(c.name)}">${escapeHtml(c.service || c.name)}</td>
       <td><span class="status-badge status-badge-${escapeHtml(c.state)}" title="${escapeHtml(c.status)}">${escapeHtml(c.state)}</span></td>
@@ -355,8 +361,9 @@ export function createStacksView(node, rootEl) {
   function groupRow(key, label, count) {
     const tr = document.createElement("tr");
     tr.classList.add("stack-row", "group-row");
+    tr.dataset.key = key;
     const open = expanded.has(key);
-    tr.innerHTML = `<td colspan="7"><button type="button" class="row-toggle" aria-expanded="${open}">▾</button>${escapeHtml(label)} <span class="dim-cell">${count}</span></td>`;
+    tr.innerHTML = `<td colspan="7"><button type="button" class="row-toggle" data-action="toggle" aria-expanded="${open}">▾</button>${escapeHtml(label)} <span class="dim-cell">${count}</span></td>`;
     tr.querySelector(".row-toggle").addEventListener("click", () => toggleKey(key));
     return tr;
   }
@@ -375,8 +382,14 @@ export function createStacksView(node, rootEl) {
     }
   }
 
+  const drawRows = steadyRows(bodyEl, () => fillRows(lastStacks));
+
   function renderRows(stacks) {
     lastStacks = stacks;
+    drawRows();
+  }
+
+  function fillRows(stacks) {
     const key = SORT_KEYS[sortColumn];
     const sorted = [...stacks].sort((a, b) => {
       const va = key(a);
@@ -406,5 +419,5 @@ export function createStacksView(node, rootEl) {
   }
 
   loadFolder();
-  return { renderRows };
+  return { renderRows, loadMissing: () => folderKnown || loadFolder() };
 }

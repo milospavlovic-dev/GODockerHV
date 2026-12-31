@@ -162,3 +162,14 @@ func TestReadAllocationParsesEveryRenderedTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocationReadsTheNumberedDiskFile(t *testing.T) {
+	alloc, ok := allocationFromMeta([]byte(`{"disk_size":"64G","extra_disk_sizes":["50G"],"extra_disk_index":[2]}`), "web",
+		func(name string) (int64, bool) { return 7 << 20, name == "web-data2" })
+	if !ok || len(alloc.Disks) != 2 {
+		t.Fatalf("got %+v, %v", alloc, ok)
+	}
+	if d := alloc.Disks[1]; d.Label != "data2" || d.UsedMB != 7 {
+		t.Errorf("got %+v, want data2 with 7 MB used", d)
+	}
+}

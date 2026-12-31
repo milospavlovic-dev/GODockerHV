@@ -24,3 +24,13 @@ func TestRollbackRefsAreValidAndKeptApartPerStack(t *testing.T) {
 		t.Errorf("stack web's filter %q matches stack web-app's %q", glob, name)
 	}
 }
+
+func TestParseComposeImagesSkipsWarnings(t *testing.T) {
+	got, err := parseComposeImages("time=... level=warning msg=\"the {X} variable is not set\"\n{\n  \"services\": {\"app\": {\"image\": \"app:v2\"}, \"built\": {\"build\": {}}}\n}\ntrailing\n")
+	if err != nil || len(got) != 2 || got["app"] != "app:v2" || got["built"] != "" {
+		t.Errorf("got %v, %v", got, err)
+	}
+	if _, err := parseComposeImages("no such file"); err == nil {
+		t.Errorf("output without a configuration was accepted")
+	}
+}

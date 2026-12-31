@@ -60,6 +60,16 @@ func (s *Sessions) Get(token string, now time.Time, active bool) (Session, bool)
 	return *sess, true
 }
 
+// Peek returns the session without checking its age or marking it as used.
+func (s *Sessions) Peek(token string) (Session, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess, ok := s.m[token]; ok {
+		return *sess, true
+	}
+	return Session{}, false
+}
+
 func (s *Sessions) Delete(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

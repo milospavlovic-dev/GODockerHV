@@ -1,4 +1,5 @@
 import { callAPIJSON } from "../api.js";
+import { vmURL } from "../format.js";
 
 const LOCAL_IP_NETWORK = "Local IP";
 
@@ -16,6 +17,7 @@ const copyBtn = document.getElementById("local-ip-copy-btn");
 const closeBtn = document.getElementById("local-ip-close-btn");
 
 let current = null;
+let saving = false;
 
 export function isLocalIPNetwork(name) {
   return name === LOCAL_IP_NETWORK;
@@ -37,15 +39,15 @@ function guestInstructions(r) {
 }
 
 // Resolves true once the VM was saved on "Local IP", false if cancelled.
-export async function openLocalIPDialog(name) {
-  vmNameEl.textContent = name;
+export async function openLocalIPDialog(vm) {
+  vmNameEl.textContent = vm.name;
   formEl.hidden = false;
   doneEl.hidden = true;
   errorEl.textContent = "";
   ipInput.value = "";
   gwInput.value = "";
   try {
-    const cfg = await callAPIJSON(`/api/vms/${encodeURIComponent(name)}/config`);
+    const cfg = await callAPIJSON(vmURL(vm, "/config"));
     if (cfg.local_ips && cfg.local_ips.length) {
       ipInput.value = cfg.local_ips[0].ip;
       gwInput.value = cfg.local_ips[0].gateway;
@@ -56,7 +58,7 @@ export async function openLocalIPDialog(name) {
   dialog.showModal();
   ipInput.focus();
   return new Promise((resolve) => {
-    current = { name, resolve, saved: false };
+    current = { vm, resolve, saved: false };
   });
 }
 
@@ -69,22 +71,25 @@ saveBtn.addEventListener("click", async () => {
     return;
   }
   errorEl.textContent = "";
-  saveBtn.disabled = true;
+  const mine = current;
+  saving = true;
+  saveBtn.disabled = cancelBtn.disabled = true;
   saveBtn.textContent = "Checking…";
   try {
-    const r = await callAPIJSON(`/api/vms/${encodeURIComponent(current.name)}/network`, {
+    const r = await callAPIJSON(vmURL(mine.vm, "/network"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ network: LOCAL_IP_NETWORK, local_ips: [{ ip, gateway }] }),
     });
-    current.saved = true;
+    mine.saved = true;
     guestEl.textContent = guestInstructions(r);
     formEl.hidden = true;
     doneEl.hidden = false;
   } catch (err) {
     errorEl.textContent = err.message;
   } finally {
-    saveBtn.disabled = false;
+    saving = false;
+    saveBtn.disabled = cancelBtn.disabled = false;
     saveBtn.textContent = "Save";
   }
 });
@@ -105,6 +110,8 @@ function finish() {
 
 cancelBtn.addEventListener("click", finish);
 closeBtn.addEventListener("click", finish);
+// The save can't be called back, and its answer is what to set in the guest.
+dialog.addEventListener("cancel", (e) => saving && e.preventDefault());
 dialog.addEventListener("close", () => {
   if (current) {
     current.resolve(current.saved);

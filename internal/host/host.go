@@ -112,7 +112,8 @@ func parseProcStatCPU(data []byte) (idle, total uint64, ok bool) {
 	if len(vals) < 4 {
 		return 0, 0, false
 	}
-	for _, v := range vals {
+	// guest and guest_nice (the 9th and 10th) are already in user and nice.
+	for _, v := range vals[:min(len(vals), 8)] {
 		total += v
 	}
 	idle = vals[3] // idle

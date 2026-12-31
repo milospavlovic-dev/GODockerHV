@@ -95,7 +95,7 @@
   <h2>Network map — <span id="netmap-host"></span></h2>
   <div id="netmap-svg" class="netmap-svg"></div>
   <p class="hint">Solid line: reachable by address. Dashed: only through the ports published on
-    127.0.0.1 (console, VNC, RDP, SSH). Blue line: the VM is on the stack's network and
+    the host (console, VNC, RDP, SSH). Blue line: the VM is on the stack's network and
     reaches its containers by name. Green dot: running.</p>
   <menu><button type="button" id="netmap-close-btn">Close</button></menu>
 </dialog>
@@ -727,10 +727,10 @@
 
     <section data-step="7">
       <h2>Ports</h2>
-      <label>Host port for noVNC <input name="port_vnc" type="number" required></label>
-      <label>Host port for native VNC <input name="port_vnc_raw" type="number" required></label>
-      <label>Host port for RDP <input name="port_rdp" type="number" required></label>
-      <label>Host port for SSH <input name="port_ssh" type="number" required></label>
+      <label>Host port for noVNC <input name="port_vnc" type="number" min="1" max="65535" required></label>
+      <label>Host port for native VNC <input name="port_vnc_raw" type="number" min="1" max="65535" required></label>
+      <label>Host port for RDP <input name="port_rdp" type="number" min="1" max="65535" required></label>
+      <label>Host port for SSH <input name="port_ssh" type="number" min="1" max="65535" required></label>
     </section>
 
     <section data-step="8">

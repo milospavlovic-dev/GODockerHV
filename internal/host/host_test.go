@@ -120,6 +120,7 @@ func TestGetRemoteRejectsMalformedOutput(t *testing.T) {
 
 func TestParseDefaultRouteReadsGatewayLittleEndian(t *testing.T) {
 	route := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
+		"tun0\t00000000\t0100080A\t0003\t0\t0\t0\t00000080\t0\t0\t0\n" +
 		"br0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n" +
 		"br0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
 	iface, gw := parseDefaultRoute(bufio.NewScanner(strings.NewReader(route)))
@@ -149,5 +150,13 @@ func TestParseRemoteNetKeepsTheLANSide(t *testing.T) {
 	}
 	if len(ifaces) != 1 || ifaces[0].Name != "enp1s0" || ifaces[0].Addr.String() != "192.168.1.7" || ifaces[0].Net.String() != "192.168.1.0/24" {
 		t.Errorf("ifaces = %+v, want only enp1s0 192.168.1.7 in 192.168.1.0/24", ifaces)
+	}
+}
+
+func TestGuestTimeIsNotCountedTwice(t *testing.T) {
+	// user nice system idle iowait irq softirq steal guest guest_nice
+	idle, total, ok := parseProcStatCPU([]byte("cpu  50 0 0 50 0 0 0 0 50 0\n"))
+	if !ok || idle != 50 || total != 100 {
+		t.Errorf("got idle %d of %d (%v), want 50 of 100", idle, total, ok)
 	}
 }

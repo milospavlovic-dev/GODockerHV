@@ -17,14 +17,16 @@ const recoverCloseBtn = document.getElementById("recover-close-btn");
 let currentNode = null;
 
 async function reloadRecoverList() {
+  const node = currentNode;
   let orphans;
   try {
     orphans = await callAPIJSON("/api/vms/orphaned");
   } catch (err) {
-    recoverListEl.innerHTML = `<li>Failed to load: ${escapeHtml(err.message)}</li>`;
+    if (node === currentNode) recoverListEl.innerHTML = `<li>Failed to load: ${escapeHtml(err.message)}</li>`;
     return;
   }
-  const forNode = orphans.filter((o) => o.node === currentNode.name);
+  if (node !== currentNode) return;
+  const forNode = orphans.filter((o) => o.node === node.name);
   recoverListEl.innerHTML = "";
   if (forNode.length === 0) {
     recoverListEl.innerHTML = "<li>(nothing to recover)</li>";
@@ -57,6 +59,7 @@ async function reloadRecoverList() {
 
 export function openRecoverDialog(node) {
   currentNode = node;
+  recoverListEl.innerHTML = "<li>Loading…</li>";
   reloadRecoverList();
   recoverDialog.showModal();
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"dockerhv/internal/auth"
 	"dockerhv/internal/docker"
 	"dockerhv/internal/vm"
 )
@@ -31,7 +32,7 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-origin console connection refused", http.StatusForbidden)
 		return
 	}
-	node, cli, err := s.resolveVMNode(r.Context(), name)
+	node, cli, err := s.resolveVMNode(r, name)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -47,6 +48,9 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	target := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(int(v.VNCPort)))}
 	prefix := "/vm/" + name + "/console"
+	if n := r.PathValue("node"); n != "" {
+		prefix = "/node/" + n + prefix
+	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
@@ -61,7 +65,57 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 		// 127.0.0.1 (made by the node's own service).
 		proxy.Transport = s.consoleTransport(node)
 	}
+	if isWebSocket(r) {
+		s.consoles.Add(1)
+		defer s.consoles.Add(-1)
+	}
+	if s.auth != nil && isWebSocket(r) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		go s.watchConsole(ctx, cancel, r)
+		r = r.WithContext(ctx)
+	}
 	proxy.ServeHTTP(w, r)
+}
+
+// consoleCheckEvery is how often an open console's login is checked again.
+const consoleCheckEvery = 5 * time.Second
+
+// watchConsole closes a console once consoleAllowed says no.
+func (s *Server) watchConsole(ctx context.Context, closeIt func(), r *http.Request) {
+	defer closeIt()
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return
+	}
+	sess, ok := s.auth.sessions.Peek(c.Value)
+	if !ok {
+		return
+	}
+	tick := time.NewTicker(consoleCheckEvery)
+	defer tick.Stop()
+	for s.consoleAllowed(c.Value, &sess, time.Now()) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// consoleAllowed says whether an open console may stay: not when its user
+// logged out, was deleted, got a new password or reached the longest
+// session. An hour without a click in the dashboard doesn't close it: the
+// user may be working in the console, and its traffic doesn't tell. sess is
+// the session as last seen.
+func (s *Server) consoleAllowed(token string, sess *auth.Session, now time.Time) bool {
+	if cur, ok := s.auth.sessions.Peek(token); ok {
+		*sess = cur
+	} else if now.Sub(sess.LastActive) <= auth.SessionIdle {
+		return false // logged out, not idle
+	}
+	u, ok := s.auth.users.user(sess.User)
+	return ok && u.Hash == sess.Stamp && now.Sub(sess.Created) <= auth.SessionMaxAge
 }
 
 func isWebSocket(r *http.Request) bool {

@@ -25,7 +25,7 @@ func parseDefaultRoute(sc *bufio.Scanner) (string, net.IP) {
 	sc.Scan() // header
 	for sc.Scan() {
 		f := strings.Fields(sc.Text())
-		if len(f) < 3 || f[1] != "00000000" {
+		if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" { // a VPN's 0.0.0.0/1 has another mask
 			continue
 		}
 		v, err := strconv.ParseUint(f[2], 16, 32)

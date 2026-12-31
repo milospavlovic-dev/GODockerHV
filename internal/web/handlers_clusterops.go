@@ -179,7 +179,9 @@ func (s *Server) clusterPower(w http.ResponseWriter, r *http.Request, start bool
 		action, done = "Start cluster", "running"
 	}
 	entry := jobAuditEntry(r, action, key, "")
+	finished := s.working()
 	go func() {
+		defer finished()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		var err error
@@ -296,11 +298,15 @@ func removeNodeVM(ctx context.Context, cli *client.Client, node vm.Node, cluster
 	if err := checkNodeVM(ctx, cli, cluster, name); err != nil {
 		return err
 	}
+	ctx = context.WithoutCancel(ctx)
+	diskDir, err := docker.DiskDir(ctx, cli, name)
+	if err != nil && !client.IsErrNotFound(err) {
+		return fmt.Errorf("deleting %s: %w", name, err)
+	}
 	if err := docker.RemoveVM(ctx, cli, name); err != nil && !client.IsErrNotFound(err) {
 		return fmt.Errorf("deleting %s: %w", name, err)
 	}
-	vm.RemoveVMFiles(ctx, cli, node, name, true)
-	return nil
+	return vm.RemoveVMFiles(ctx, cli, node, name, diskDir, true)
 }
 
 // checkNodeVM refuses a VM named like a node that lacks this cluster's

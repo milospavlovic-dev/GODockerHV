@@ -201,6 +201,15 @@ func (s *Server) handleCreateStack(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no Stacks folder is set for "+node.Name, http.StatusConflict)
 		return
 	}
+	cli, err := s.clients.Get(node.Name, node.SSHHost, node.Password)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if err := stackHost(node).CheckProject(r.Context(), cli, node.StacksDir, body.Name); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err := stackHost(node).WriteStackFile(r.Context(), node.StacksDir, body.Name, body.Content, "", true); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -243,28 +252,58 @@ var composeArgs = map[string][]string{
 	"down":    {"down"},
 }
 
+// composeTimeout ends an action whose host went away: it holds the stack.
+const composeTimeout = time.Hour
+
+// claimStack lets one action at a time change a stack.
+func (s *Server) claimStack(w http.ResponseWriter, node vm.Node, name string) (done func(), ok bool) {
+	key := jobKey(node, name)
+	if _, taken := s.stackActions.LoadOrStore(key, true); taken {
+		http.Error(w, "another action on "+name+" is still running", http.StatusConflict)
+		return nil, false
+	}
+	return func() { s.stackActions.Delete(key) }, true
+}
+
 func (s *Server) composeActionHandler(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		node, cli, name, ok := s.ownStack(w, r)
 		if !ok {
 			return
 		}
+		done, ok := s.claimStack(w, node, name)
+		if !ok {
+			return
+		}
+		defer done()
+		if err := stackHost(node).CheckProject(r.Context(), cli, node.StacksDir, name); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		host := stackHost(node)
-		ctx := r.Context()
+		// A closed tab must not cut an Update in half.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), composeTimeout)
+		defer cancel()
 		switch action {
 		case "update":
-			kept, err := docker.KeepForRollback(ctx, cli, name)
+			out, err := host.Compose(ctx, node.StacksDir, name, "pull")
 			if err != nil {
-				writeLog(w, "", err)
+				writeLog(w, out, err)
 				return
 			}
-			pull, err := host.Compose(ctx, node.StacksDir, name, "pull")
+			images, err := host.ComposeImages(ctx, node.StacksDir, name)
 			if err != nil {
-				writeLog(w, docker.JoinLog("Kept for Rollback:", strings.Join(kept, "\n"), "", pull), err)
+				writeLog(w, out, err)
+				return
+			}
+			kept, err := docker.KeepForRollback(ctx, cli, name, images)
+			out = docker.JoinLog("Kept for Rollback:", strings.Join(kept, "\n"), "", out)
+			if err != nil {
+				writeLog(w, out, err)
 				return
 			}
 			up, err := host.Compose(ctx, node.StacksDir, name, "up", "-d")
-			writeLog(w, docker.JoinLog("Kept for Rollback:", strings.Join(kept, "\n"), "", pull, up, s.joinStackVMs(ctx, node, cli, name)), err)
+			writeLog(w, docker.JoinLog(out, up, s.joinStackVMs(ctx, node, cli, name)), err)
 		case "rollback":
 			restored, err := docker.RestoreRollback(ctx, cli, name)
 			if err != nil {
@@ -276,6 +315,9 @@ func (s *Server) composeActionHandler(action string) http.HandlerFunc {
 		case "down":
 			left := s.leaveStackVMs(ctx, node, cli, name)
 			out, err := host.Compose(ctx, node.StacksDir, name, composeArgs[action]...)
+			if err != nil { // the stack may still run
+				out = docker.JoinLog(out, s.rejoinStackVMs(ctx, node, cli, name))
+			}
 			writeLog(w, docker.JoinLog(left, out), err)
 		default:
 			out, err := host.Compose(ctx, node.StacksDir, name, composeArgs[action]...)
@@ -294,21 +336,34 @@ func (s *Server) handleDeleteStack(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	done, ok := s.claimStack(w, node, name)
+	if !ok {
+		return
+	}
+	defer done()
+	if err := stackHost(node).CheckProject(r.Context(), cli, node.StacksDir, name); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	// A closed tab must not leave the folder half deleted, or the VMs off
+	// the network of a stack that still runs.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), composeTimeout)
+	defer cancel()
 	// The VMs' saved links go only once the stack is really gone: a failed
 	// down or folder delete leaves a stack they must still rejoin.
-	left := s.leaveStackVMs(r.Context(), node, cli, name)
-	out, err := stackHost(node).Compose(r.Context(), node.StacksDir, name, "down", "--remove-orphans")
+	left := s.leaveStackVMs(ctx, node, cli, name)
+	out, err := stackHost(node).Compose(ctx, node.StacksDir, name, "down", "--remove-orphans")
 	out = docker.JoinLog(left, out)
-	if err != nil {
+	if err != nil { // the stack may still run
+		writeLog(w, docker.JoinLog(out, s.rejoinStackVMs(ctx, node, cli, name)), err)
+		return
+	}
+	if err := docker.DeleteStackFolder(ctx, cli, node.StacksDir, name); err != nil {
 		writeLog(w, out, err)
 		return
 	}
-	if err := docker.DeleteStackFolder(r.Context(), cli, node.StacksDir, name); err != nil {
-		writeLog(w, out, err)
-		return
-	}
-	docker.DropRollback(r.Context(), cli, name)
-	out = docker.JoinLog(out, s.forgetStackLinks(r.Context(), node, cli, name))
+	docker.DropRollback(ctx, cli, name)
+	out = docker.JoinLog(out, s.forgetStackLinks(ctx, node, cli, name))
 	writeLog(w, docker.JoinLog(out, "Deleted "+path.Join(node.StacksDir, name)), nil)
 }
 

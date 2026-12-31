@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 
-	dockeractions "dockerhv/internal/docker"
 	"dockerhv/internal/vm"
 )
 
@@ -64,7 +63,7 @@ func (s *Server) handleRecreateVM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	if err := s.vmBusy(r.Context(), cli, name); err != nil {
+	if err := s.vmBusy(r.Context(), node, cli, name); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -97,18 +96,20 @@ func (s *Server) handleRecreateVM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if _, err := vm.Create(r.Context(), cli, node, networks, req); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if status, err := s.createVM(r.Context(), node, cli, networks, req, false); err != nil {
+		http.Error(w, err.Error(), status)
 		return
 	}
 
-	if body.LaunchNow {
-		if err := s.refuseDuplicate(r.Context(), node, cli, name); err != nil {
-			http.Error(w, "recreated but not started: "+err.Error(), http.StatusConflict)
+	if req.Network == vm.LocalIPNetworkName {
+		if err := s.ensureNetdOn(r.Context(), cli, node, ""); err != nil {
+			http.Error(w, "recreated, but the helper on "+node.Name+" did not start: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if err := dockeractions.StartVM(r.Context(), cli, name); err != nil {
-			http.Error(w, "recreated but failed to start: "+err.Error(), http.StatusInternalServerError)
+	}
+	if body.LaunchNow {
+		if status, err := s.startVM(r.Context(), node, cli, name); err != nil {
+			http.Error(w, "recreated but not started: "+err.Error(), status)
 			return
 		}
 	}

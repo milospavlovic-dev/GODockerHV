@@ -1,10 +1,12 @@
 package web
 
 import (
+	"errors"
 	"testing"
 
 	"dockerhv/internal/docker"
 	"dockerhv/internal/k8s"
+	"dockerhv/internal/vm"
 )
 
 func TestParseClusterStateCountsUserPodsOnly(t *testing.T) {
@@ -56,5 +58,31 @@ func TestClusterAutostartOrderPutsServerFirstAfterOthers(t *testing.T) {
 	off := clusterAutostartOrder(vms, members, false)
 	if off["dev-server"] != [2]int{0, 0} || off["dev-agent1"] != [2]int{0, 0} || off["WIN1101"] != [2]int{2, 0} {
 		t.Errorf("off = %v", off)
+	}
+}
+
+func TestFreeSubnetSkipsOtherAppsClusters(t *testing.T) {
+	list := []*k8s.Cluster{{Nodes: []k8s.Node{{Address: "10.77.0.11"}}}}
+	nets := []vm.Network{{Name: "k8s-other", McastAddr: "239.77.1.1"}, {Name: "lab", McastAddr: "230.0.0.1"}}
+	if got, err := freeSubnet(list, nets); err != nil || got != 2 {
+		t.Errorf("freeSubnet = %d, %v; want 2", got, err)
+	}
+}
+
+func TestRefusedClusterJobGivesBackTheLastOutcome(t *testing.T) {
+	var j clusterJobs
+	j.begin("dev")
+	j.end("dev", errors.New("disk full"))
+	if !j.begin("dev") || j.begin("dev") {
+		t.Fatal("one job at a time")
+	}
+	j.cancel("dev")
+	if got := j.get("dev"); got == nil || got.Running || got.Error != "disk full" {
+		t.Errorf("after a refused job: %+v", got)
+	}
+	j.begin("new")
+	j.cancel("new")
+	if got := j.get("new"); got != nil {
+		t.Errorf("a refused first job stays: %+v", got)
 	}
 }
